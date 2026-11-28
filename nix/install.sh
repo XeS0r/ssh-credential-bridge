@@ -116,7 +116,7 @@ do_install() {
     # Points the unit at the new credential-bridged and restarts the daemon.
     "$bin_dir/credential-bridge-ctl" daemon install
   else
-    echo "next: credential-bridge-ctl init, profile add dev ssh.keys=all, daemon install,"
+    echo "next: credential-bridge-ctl init, profile add dev, profile key add dev --all, daemon install,"
     echo "      server add NAME --profile dev, server ssh-config NAME, check (see README.md)"
   fi
 

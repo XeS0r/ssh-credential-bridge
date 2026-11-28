@@ -261,7 +261,7 @@ mod tests {
         // main is add_to and shown by profile dev: refused, with the fixes.
         let message = format!("{:#}", run(&ctx, remove("main")).unwrap_err());
         assert!(message.contains("agent.add_to, profile.dev.ssh.keys"), "{message}");
-        assert!(message.contains("credential-bridge-ctl profile set dev ssh.keys=none"), "{message}");
+        assert!(message.contains("credential-bridge-ctl profile key remove dev main"), "{message}");
         assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), TEXT);
     }
 

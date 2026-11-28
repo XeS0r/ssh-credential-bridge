@@ -816,12 +816,12 @@ needed.
    `HAVEKEY` with several keygrips asks only for the listed ones, and the answers of
    `KEYINFO --list` and `HAVEKEY --list` are cut down to the listed keys. So `gpg -K` on
    the server shows only those keys. gpg-agent names keys by keygrip;
-   `ctl profile set … gpg.keys=` also takes a fingerprint (of a primary key: the
-   keygrips of its (sub)keys that can do what `allow` says; of a subkey: that one), a
-   key ID, an e-mail address or a name (exactly one secret key must match), looked up
-   with the local `gpg --list-secret-keys --with-keygrip`, and writes keygrips.
-   `ctl check` warns about keygrips no local secret key has, and names the command when
-   one is a fingerprint.
+   `ctl profile gpg key add` also takes a fingerprint (of a primary key: the keygrips of
+   its (sub)keys that can do what `allow` says; of a subkey: that one), a key ID, an
+   e-mail address or a name (exactly one secret key must match), looked up with the
+   local `gpg --list-secret-keys --with-keygrip`, and writes keygrips. `ctl check` warns
+   about keygrips no local secret key has, and names the command when one is a
+   fingerprint.
 5. With `confirm` in `gpg` (see [Approvals and locking](#approvals-and-locking)) the
    worker answers a `PKSIGN` or `PKDECRYPT` that the filter allows with `Approval`
    (operation, selected keygrip) instead of forwarding it; the core asks, then sends the
@@ -1014,21 +1014,29 @@ sections, as `ctl <group> <verb> [name] [options]` with the verbs `add`, `list`,
 ```text
 init [--yes] [--force]    check [NAME…|--all]    log [-f]    completions SHELL
 access [SERVER…] [--list | --by server|key|source | --json] [--offline]
+grant  SERVER ssh KEY… | git URL --source NAME | gpg OPS [--key KEY…]  [--shared|--own]
+revoke SERVER ssh KEY… | git URL | gpg [OPS]                           [--shared|--own]
 config show | path | check | edit
 agent add | list | set | remove
 source add github|gitlab|forgejo|gitea|helper | list | show | test | set | remove
        (source add github NAME --auth app --create: a new GitHub App)
-profile add | list | show | set | remove     profile rule add | list | set | remove
+profile add [--from P] | list | show | remove
+profile rule add | list | set | move | remove
+profile key add | remove | confirm | list
+profile gpg add | remove | confirm | list     profile gpg key add | remove
+profile hops     profile signing
 server add | list | show | set | remove | uninstall | ssh-config | keys | token
 vault list | show | setup | forget | unlock | lock
 gpg setup | set | remove
-daemon set | reload | install | uninstall | start | stop | status | alive
+daemon set | reload | install | uninstall | start | stop | status
+       (daemon alive, for Match exec in the ssh config snippet, is not in the help)
 ```
 
 ```console
 $ credential-bridge-ctl init --yes
-$ credential-bridge-ctl gpg set                   # [gpg], needed for gpg=sign
-$ credential-bridge-ctl profile add build ssh.keys=yubikey gpg=sign
+$ credential-bridge-ctl profile add build
+$ credential-bridge-ctl profile key add build yubikey
+$ credential-bridge-ctl profile gpg add build sign  # creates [gpg] if missing
 $ credential-bridge-ctl profile rule add build 'https://github.com/my-org/*' --source my-org --permission contents=write
 $ credential-bridge-ctl server add buildserver --profile build
 ✓ host key             ssh-ed25519 SHA256:3f9K… (used by ssh)
@@ -1082,7 +1090,12 @@ $ credential-bridge-ctl log -f
 - `server list` and `server show` show how each server's keys are known
   (`known_hosts buildserver: ssh-ed25519, ssh-rsa` or `pinned: ssh-ed25519`), with the
   keys known_hosts lists right now, known_hosts files that cannot be read, and keys that
-  belong to more than one server.
+  belong to more than one server. `server show` is about the registration only, as a
+  tree with each problem at what it concerns: the host keys, the ssh config for the
+  server from `ssh -G` (`ForwardAgent` to the proxy's forward socket, and not `yes` or
+  another agent, which would hand the server every key past its profile; `IdentityAgent`
+  to the proxy), as `check` and `server add` judge it, then whether ctl manages the git
+  config; what the server may use is `access SERVER`'s.
 - `server remove NAME` needs `[server.NAME]` in the file (checked in the file before
   anything else). With `--remote` it first runs
   `credential-bridge-remote uninstall --remove-binary` on the server, which is still
@@ -1186,26 +1199,41 @@ $ credential-bridge-ctl log -f
 - **Referential safety.** Removing a profile a server uses, a source a rule uses, or an
   upstream that `add_to` or a profile's `ssh.keys` names is refused with the users and
   the command that fixes each (`server set … --profile`, `profile rule remove …`,
-  `profile set … ssh.keys=…`).
-- **Values.** `profile set` takes `KEY=VALUE` (`ssh.keys=all|none|a,b`, where an entry
-  may also be one key: `SHA256:…` as written; a public key line, a `.pub` file or the
-  comment of exactly one key the agents hold (asked from the daemon) written as its
-  fingerprint; `ssh.confirm=always|never|8h`, `hops.ssh|git|gpg=true|false`,
-  `signing=ssh`, `gpg=sign,decrypt|none`, `gpg.keys=…` with keygrips, fingerprints, key
-  IDs or e-mail addresses, written as keygrips in `gpg = { allow, keys }`,
-  `gpg.confirm=…`, `gpg.confirm.sign=…`, `gpg.confirm.decrypt=…`,
-  `hops.confirm=separate|shared`, and `ssh.confirm[ENTRY]=…` for one entry of
-  `ssh.keys`, which takes the same forms as `ssh.keys` and turns the entry into
-  `{ key|upstream = …, confirm = … }`) and `--unset KEY` (`--unset 'ssh.confirm[ENTRY]'`
-  turns the entry back into a string); `source set NAME --user LOGIN|--no-user` changes
-  the account of a gh source and `--confirm VALUE|--no-confirm` its approval;
+  `profile key remove …`).
+- **Values.** An ssh key entry is an upstream name or one key: `SHA256:…` as written; a
+  public key line, a `.pub` file or the comment of exactly one key the agents hold
+  (asked from the daemon) written as its fingerprint. A gpg key is a keygrip, a
+  fingerprint, a key ID or an e-mail address, written as keygrips in
+  `gpg = { allow, keys }`. An approval is `always`, `never` or a duration such as `8h`.
+  `source set NAME --user LOGIN|--no-user` changes the account of a gh source and
+  `--confirm VALUE|--no-confirm` its approval;
   `profile rule add … --confirm VALUE [--remember repo|owner|rule]` and
-  `profile rule set PROFILE URL --confirm …|--no-confirm [--remember …]` that of a rule;
-  `profile.unregistered` takes only `ssh.keys`, `ssh.confirm`, `ssh.confirm[ENTRY]`,
-  `hops.ssh` and `hops.confirm`, and loosening it prints the warnings of `check`.
-  `source add` takes secrets only as references (`op://`, `bw://`, `keepassxc://`,
-  `pass://`, `cmd:` …); anything else is refused without repeating the value, which may
-  be the secret itself.
+  `profile rule set PROFILE URL --confirm …|--no-confirm [--remember …]` that of a rule.
+  `profile.unregistered` takes only ssh keys and their approvals and `hops --ssh` and
+  `--confirm`, and loosening it prints the warnings of `check`. `source add` takes
+  secrets only as references (`op://`, `bw://`, `keepassxc://`, `pass://`, `cmd:` …);
+  anything else is refused without repeating the value, which may be the secret itself.
+- **Profiles in words.** Each part of a profile has its commands, and `key` and `gpg`
+  work alike: `add`, `remove`, `confirm`, `list`, where `add --all` means every key and
+  `remove --all` nothing. `profile key add|remove|confirm|list` for `ssh.keys` and its
+  approvals (`confirm WHEN` for the profile, `confirm WHEN --key KEY…` for single
+  entries, `--reset` back to the default; `add --replace` makes the given keys the whole
+  list in one change; `list` also shows the keys the daemon gives the profile's servers
+  now); `profile gpg add|remove|confirm|list` for the operations (`add` creates `[gpg]`
+  if missing, `remove --all` takes gpg away) and `profile gpg key add|remove` for its
+  keys (`add --all` allows every key; removing the last key is refused, as it would do
+  the same); `profile hops` and `profile signing`. A new profile is empty or a copy
+  (`profile add NAME --from PROFILE`). `profile rule set` changes a rule's source,
+  permissions, `per` and approval, `profile rule move` its place (`--before URL` or
+  `--last`); `source set` a source's account, approval, cache, host, references and
+  `max_permissions`. Several changes in one go: `config edit`.
+- **`grant` / `revoke`** change what one server may use: ssh keys, a git rule, gpg
+  operations (with keys and approval). They write the server's profile; if other servers
+  share it, `--shared` changes it for all of them and `--own` first copies it to
+  `<profile>-<server>` (with a number if the name is taken) for this server alone; a
+  profile no other server uses is changed in place. On a terminal ctl asks which
+  (`a`/`all`, `o`/`own`); elsewhere one of the two is required. `revoke SERVER gpg`
+  without operations left removes `gpg` altogether.
 - **`access`** shows what each server may use, worked out from the configuration: per
   server (and for hosts without an entry) its ssh keys, git rules with their source (gh
   account, vault reference, App), gpg operations and keys, hops and signing, each with

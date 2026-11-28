@@ -141,7 +141,8 @@ if ! $updating; then
 
 Next (see README.md):
   credential-bridge-ctl init                    # finds your agents, writes the configuration
-  credential-bridge-ctl profile add dev ssh.keys=all
+  credential-bridge-ctl profile add dev
+  credential-bridge-ctl profile key add dev --all       # every key of every agent
   credential-bridge-ctl daemon install
   credential-bridge-ctl server add NAME --profile dev
   credential-bridge-ctl server ssh-config NAME  # add what it prints to ~/.ssh/config

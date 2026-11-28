@@ -661,8 +661,9 @@ fn gpg_key_lines(config: &Config, keys: anyhow::Result<Vec<GpgKey>>) -> Vec<Line
         let fingerprint = missing.iter().find(|keygrip| subkeys().any(|key| key.fingerprint == ***keygrip));
         lines.push(match fingerprint {
             Some(fingerprint) => line.with_hint(format!(
-                "{fingerprint} is a fingerprint: credential-bridge-ctl profile set {} gpg.keys={fingerprint} writes its keygrips",
-                profile.name
+                "{fingerprint} is a fingerprint: credential-bridge-ctl profile gpg key add {profile} {fingerprint} \
+                 writes the keygrips of its keys in its place",
+                profile = profile.name
             )),
             None => line,
         });
@@ -680,30 +681,26 @@ fn check_ssh_config(ctx: &Context, config: &Config, shell: &dyn RemoteShell, rep
         // Any host will do; ssh -G does not connect.
         let probe = config.servers.keys().next().map_or("credential-bridge-check.invalid", String::as_str);
         match shell.ssh_g(probe) {
-            Ok(output)
-                if EffectiveSshConfig::parse(&output).identity_agent_is(&config.daemon.socket, home) =>
-            {
-                report.push(Line::ok("ssh config", "IdentityAgent is the proxy"));
+            Ok(output) => {
+                match EffectiveSshConfig::parse(&output).identity_problem(&config.daemon.socket, home) {
+                    None => report.push(Line::ok("ssh config", "IdentityAgent is the proxy")),
+                    Some(problem) => report.push(
+                        Line::warn("ssh config", format!("IdentityAgent {problem}"))
+                            .with_hint("credential-bridge-ctl server ssh-config"),
+                    ),
+                }
             }
-            Ok(_) => report.push(
-                Line::warn("ssh config", "IdentityAgent is not the proxy: own logins bypass it")
-                    .with_hint("credential-bridge-ctl server ssh-config"),
-            ),
             Err(error) => report.push(Line::warn("ssh config", error.to_string())),
         }
     }
     for name in config.servers.keys() {
-        let hint = format!("credential-bridge-ctl server ssh-config {name}");
         match shell.ssh_g(name) {
-            Ok(output)
-                if EffectiveSshConfig::parse(&output).forwards_to(&config.daemon.forward_socket, home) =>
-            {
-                report.push(Line::ok("ssh config", format!("ForwardAgent to the proxy for {name}")));
-            }
-            Ok(_) => report.push(
-                Line::warn("ssh config", format!("no ForwardAgent to the proxy for {name}")).with_hint(hint),
+            // As server add and server show judge it.
+            Ok(output) => report.push(super::server::ssh_config_line(ctx, config, name, &output)),
+            Err(error) => report.push(
+                Line::warn("ssh config", error.to_string())
+                    .with_hint(format!("credential-bridge-ctl server ssh-config {name}")),
             ),
-            Err(error) => report.push(Line::warn("ssh config", error.to_string()).with_hint(hint)),
         }
     }
 }
@@ -938,9 +935,9 @@ profile = "build"
                 "9".repeat(40)
             )
         );
-        assert!(
-            lines[0].hint.as_deref().unwrap().contains(&format!("profile set typo gpg.keys={fingerprint}"))
-        );
+        assert!(lines[0].hint.as_deref().unwrap().contains(&format!(
+            "profile gpg key add typo {fingerprint} writes the keygrips of its keys in its place"
+        )));
         let lines = gpg_key_lines(&config, Err(anyhow::anyhow!("gpg is not installed")));
         assert_eq!(lines[0].detail, "cannot check gpg.keys: gpg is not installed");
     }
@@ -1006,10 +1003,15 @@ profile = "build"
         assert!(labels.iter().any(|(label, _)| label == "tool gh"));
         // No gpg profile: no gpg line. No server names: no server lines.
         assert!(!labels.iter().any(|(label, _)| label == "gpg-agent" || label.starts_with("server ")));
+        assert!(report.lines.iter().any(|line| line.detail
+            == "no ForwardAgent to the proxy for buildserver (yes: forwards the agent of your own logins \
+                    (every key), past the server's profile)"));
         assert!(
-            report.lines.iter().any(|line| line.detail == "no ForwardAgent to the proxy for buildserver")
+            report
+                .lines
+                .iter()
+                .any(|line| line.detail == "IdentityAgent not set: your own logins bypass the proxy")
         );
-        assert!(report.lines.iter().any(|line| line.detail.starts_with("IdentityAgent is not the proxy")));
         assert!(labels.contains(&("ssh client".to_owned(), Status::Ok)));
         assert!(report.failed());
         assert!(shell.commands().is_empty());

@@ -9,7 +9,7 @@ use crate::assuan::{
 };
 use crate::filter::{DenyReason, Verdict, check_command};
 use crate::framing::{Turn, TurnEnd};
-use crate::keys::{ListAnswer, filter_list, listed, parse_keygrip, wants_list, words};
+use crate::keys::{ListAnswer, filter_list, leading_list, listed, parse_keygrip, wants_list, words};
 pub use credential_bridge_proto::ipc::gpg::GpgOperation;
 
 /// Where the tunnel is.
@@ -246,7 +246,9 @@ impl FilterSession {
                     KeyRule::Rewrite(format!("HAVEKEY {line}\n").into_bytes())
                 }
             }
-            "KEYINFO" if wants_list(args) => {
+            // Only a leading `--list` lists; after a keygrip gpg-agent ignores it and
+            // answers for that key, which must stay hidden like any other query.
+            "KEYINFO" if leading_list(args) => {
                 self.list_answer = Some(ListAnswer::Keyinfo);
                 KeyRule::Forward
             }
@@ -509,6 +511,12 @@ mod tests {
         assert_eq!(session.client_unit(b"KEYINFO junk\n").unwrap(), not_found);
         // gpg-agent answers about the first keygrip and ignores the rest.
         assert_eq!(session.client_unit(format!("KEYINFO {B} {A}\n").as_bytes()).unwrap(), not_found);
+        // A --list after the keygrip does not list; gpg-agent answers for B alone.
+        assert_eq!(session.client_unit(format!("KEYINFO {B} --list\n").as_bytes()).unwrap(), not_found);
+        assert_eq!(
+            session.client_unit(format!("KEYINFO --data {B} --ssh-list\n").as_bytes()).unwrap(),
+            not_found
+        );
         assert_eq!(
             session.client_unit(format!("KEYINFO --ssh-fpr {B} {A}\n").as_bytes()).unwrap(),
             not_found

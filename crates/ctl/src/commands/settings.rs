@@ -140,17 +140,16 @@ mod tests {
         gpg_set(&ctx, &GpgSetArgs { write: WriteArgs::default(), ..args }, &mut report).unwrap();
         super::super::profile::profile(
             &ctx,
-            &crate::cli::ProfileCommand::Set(crate::cli::ProfileSetArgs {
-                name: "dev".into(),
-                settings: vec!["gpg=sign".into()],
-                unset: Vec::new(),
+            &crate::cli::ProfileCommand::Gpg(crate::cli::ProfileGpgCommand::Add(crate::cli::GpgAddArgs {
+                profile: "dev".into(),
+                operations: vec![crate::cli::GpgOperationArg::Sign],
                 write: WriteArgs::default(),
-            }),
+            })),
             &mut report,
         )
         .unwrap();
         let message = format!("{:#}", gpg_remove(&ctx, &WriteArgs::default(), &mut report).unwrap_err());
-        assert!(message.contains("credential-bridge-ctl profile set dev gpg=none"), "{message}");
+        assert!(message.contains("credential-bridge-ctl profile gpg remove dev --all"), "{message}");
     }
 
     /// `gpg set` without an option keeps the socket; each outcome is reported as what

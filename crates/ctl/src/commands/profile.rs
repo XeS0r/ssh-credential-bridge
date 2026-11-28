@@ -1,4 +1,5 @@
-//! `profile add|list|show|set|remove` and `profile rule add|list|remove`.
+//! `profile add|list|show|remove` and `profile rule add|list|set|move|remove`, and the
+//! settings machinery the `profile key|gpg|hops|signing` commands share.
 
 use anyhow::{Context as _, bail};
 use credential_bridge_config::edit::{ConfirmSetting, NewRule, ProfileKey, ProfileSetting, parse_unset};
@@ -9,11 +10,10 @@ use credential_bridge_proto::ipc::git::TokenScope;
 use super::change::{apply, edit_error};
 use super::check::unregistered_line;
 use super::github_app::parse_permission_list;
-use super::server::profile_text;
 use super::{Context, gpg_keys, load_config};
 use crate::cli::{
-    ConfirmArgs, NameArg, NameWriteArgs, PerArg, ProfileAddArgs, ProfileCommand, ProfileSetArgs, RememberArg,
-    RuleAddArgs, RuleCommand, RuleRemoveArgs,
+    ConfirmArgs, NameArg, NameWriteArgs, PerArg, ProfileAddArgs, ProfileCommand, RememberArg, RuleAddArgs,
+    RuleCommand, RuleMoveArgs, RuleRemoveArgs,
 };
 use crate::report::Report;
 
@@ -31,7 +31,6 @@ pub fn profile(ctx: &Context, command: &ProfileCommand, report: &mut Report) -> 
             report.show(&show_text(&config, name)?);
             Ok(())
         }
-        ProfileCommand::Set(args) => profile_set(ctx, args, report),
         ProfileCommand::Remove(NameWriteArgs { name, write }) => {
             let summary = if name == UNREGISTERED_PROFILE {
                 "[profile.unregistered] removed: the built-in defaults apply".to_owned()
@@ -47,6 +46,10 @@ pub fn profile(ctx: &Context, command: &ProfileCommand, report: &mut Report) -> 
             Ok(())
         }
         ProfileCommand::Rule(command) => rule(ctx, command, report),
+        ProfileCommand::Key(command) => super::profile_parts::key(ctx, command, report),
+        ProfileCommand::Gpg(command) => super::profile_parts::gpg(ctx, command, report),
+        ProfileCommand::Hops(args) => super::profile_parts::hops(ctx, args, report),
+        ProfileCommand::Signing(args) => super::profile_parts::signing(ctx, args, report),
     }
 }
 
@@ -85,7 +88,7 @@ fn settings(ctx: &Context, name: &str, values: &[String]) -> anyhow::Result<Vec<
 
 /// What profile `name` will allow with gpg: a `gpg=` among `values`, else what the
 /// configuration says.
-fn gpg_operations(ctx: &Context, name: &str, values: &[String]) -> (bool, bool) {
+pub(crate) fn gpg_operations(ctx: &Context, name: &str, values: &[String]) -> (bool, bool) {
     let given = values.iter().rev().find_map(|value| {
         let (key, list) = value.split_once('=')?;
         (key.trim() == ProfileKey::Gpg.name()).then_some(list)
@@ -107,7 +110,7 @@ fn gpg_operations(ctx: &Context, name: &str, values: &[String]) -> (bool, bool) 
 /// The keygrips for the entries of `gpg.keys=LIST` ([`gpg_keys::resolve`]), joined by
 /// commas, each once. `list_keys(None)` lists every secret key, `list_keys(Some(q))` the
 /// ones `q` matches; every key is listed only if an entry has 40 hex digits.
-fn resolve_gpg_keys(
+pub(crate) fn resolve_gpg_keys(
     list: &str,
     sign: bool,
     decrypt: bool,
@@ -133,7 +136,7 @@ fn resolve_gpg_keys(
 
 /// The keys `agent.sock` shows, from the daemon (`server keys`), or why they are not
 /// available.
-fn agent_key_list(ctx: &Context) -> Result<Vec<KeyInfo>, String> {
+pub(crate) fn agent_key_list(ctx: &Context) -> Result<Vec<KeyInfo>, String> {
     match super::daemon::slow_request(ctx, &Request::Keys { server: None }) {
         Ok(Response::Keys(keys)) => Ok(keys),
         Ok(Response::Error(error)) => Err(error.message),
@@ -152,7 +155,7 @@ fn agent_key_list(ctx: &Context) -> Result<Vec<KeyInfo>, String> {
 /// `all`, `none`, upstream names, fingerprints and public key lines stay as they are. A
 /// name that is neither an upstream nor a comment is left for the configuration check,
 /// which reports it as an unknown upstream.
-fn resolve_keys(
+pub(crate) fn resolve_keys(
     ctx: &Context,
     list: &str,
     lookup: &mut dyn FnMut() -> Result<Vec<KeyInfo>, String>,
@@ -260,23 +263,51 @@ fn by_comment(comment: &str, lookup: &mut dyn FnMut() -> Result<Vec<KeyInfo>, St
     }
 }
 
-/// `profile add NAME [KEY=VALUE…]`.
+/// `profile add NAME [--from PROFILE]`.
 fn profile_add(ctx: &Context, args: &ProfileAddArgs, report: &mut Report) -> anyhow::Result<()> {
-    let settings = settings(ctx, &args.name, &args.settings)?;
-    let summary = format!("[profile.{}] added", args.name);
-    apply(ctx, args.write.dry_run, report, &summary, |doc| {
-        doc.add_profile(&args.name)?;
-        settings.iter().try_for_each(|setting| doc.set_profile(&args.name, setting))
+    let summary = match &args.from {
+        Some(from) => format!("[profile.{}] added as a copy of {from}", args.name),
+        None => format!("[profile.{}] added", args.name),
+    };
+    apply(ctx, args.write.dry_run, report, &summary, |doc| match &args.from {
+        Some(from) => doc.copy_profile(from, &args.name),
+        None => doc.add_profile(&args.name),
     })?;
     Ok(())
 }
 
-/// `profile set NAME [KEY=VALUE…] [--unset KEY…]`. For `unregistered`, the effective
-/// profile is reported with the warnings of `check`.
-fn profile_set(ctx: &Context, args: &ProfileSetArgs, report: &mut Report) -> anyhow::Result<()> {
-    let settings = settings(ctx, &args.name, &args.settings)?;
+/// Settings and unsets for one profile (`KEY=VALUE`, `KEY`, as the configuration
+/// edits take them), with an optional summary for the report (default: the settings
+/// themselves).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ProfileChange {
+    /// `KEY=VALUE`.
+    pub settings: Vec<String>,
+    /// `KEY` for `--unset`.
+    pub unset: Vec<String>,
+    /// What the report says was done.
+    pub summary: Option<String>,
+}
+
+/// Applies `change` to profile `name` in one edit, after `before` (e.g. copying a
+/// profile). `like` is the profile whose gpg operations decide which subkeys a
+/// `gpg.keys` entry stands for (`name`, or the profile a new one is copied from).
+/// Every entry is resolved (keys, gpg keys); every mistake is reported
+/// before anything changes.
+pub(crate) fn change_profile(
+    ctx: &Context,
+    name: &str,
+    like: &str,
+    change: &ProfileChange,
+    dry_run: bool,
+    report: &mut Report,
+    before: impl FnOnce(
+        &mut credential_bridge_config::edit::ConfigDocument,
+    ) -> Result<(), credential_bridge_config::edit::EditError>,
+) -> anyhow::Result<()> {
+    let settings = settings(ctx, like, &change.settings)?;
     let mut agent_keys = None;
-    let unset: Vec<(ProfileKey, Option<String>)> = args
+    let unset: Vec<(ProfileKey, Option<String>)> = change
         .unset
         .iter()
         .map(|text| {
@@ -292,9 +323,6 @@ fn profile_set(ctx: &Context, args: &ProfileSetArgs, report: &mut Report) -> any
             parse_unset(&text).map_err(edit_error)
         })
         .collect::<anyhow::Result<_>>()?;
-    if settings.is_empty() && unset.is_empty() {
-        bail!("nothing to set: give KEY=VALUE or --unset KEY (see credential-bridge-ctl profile set --help)");
-    }
     // The same key, or a part of what is unset (`gpg.confirm.sign` and `--unset
     // gpg.confirm`): unsets run after sets and would take the new value away again.
     let conflicts = |setting: &ProfileSetting, key: ProfileKey, entry: Option<&str>| {
@@ -319,22 +347,28 @@ fn profile_set(ctx: &Context, args: &ProfileSetArgs, report: &mut Report) -> any
             bail!("{set} is set and {unset} unset in one command; the unset would remove it again");
         }
     }
-    let mut changed: Vec<String> = args.settings.clone();
-    changed.extend(args.unset.iter().map(|key| format!("{key} unset")));
-    let summary = format!("[profile.{}] {}", args.name, changed.join(", "));
-    let applied = apply(ctx, args.write.dry_run, report, &summary, |doc| {
+    let summary = match &change.summary {
+        Some(summary) => summary.clone(),
+        None => {
+            let mut changed: Vec<String> = change.settings.clone();
+            changed.extend(change.unset.iter().map(|key| format!("{key} unset")));
+            format!("[profile.{name}] {}", changed.join(", "))
+        }
+    };
+    let applied = apply(ctx, dry_run, report, &summary, |doc| {
+        before(doc)?;
         for setting in &settings {
-            doc.set_profile(&args.name, setting)?;
+            doc.set_profile(name, setting)?;
         }
         for (key, entry) in &unset {
             match entry {
-                Some(entry) => doc.unset_entry_confirm(&args.name, entry)?,
-                None => doc.unset_profile(&args.name, *key)?,
+                Some(entry) => doc.unset_entry_confirm(name, entry)?,
+                None => doc.unset_profile(name, *key)?,
             }
         }
         Ok(())
     })?;
-    if args.name == UNREGISTERED_PROFILE
+    if name == UNREGISTERED_PROFILE
         && let Some(applied) = applied
     {
         report.push(unregistered_line(&applied.config));
@@ -354,15 +388,46 @@ fn rule(ctx: &Context, command: &RuleCommand, report: &mut Report) -> anyhow::Re
         }
         RuleCommand::Set(args) => {
             let confirm = confirm_setting(&args.confirm)?;
-            let summary = match &confirm {
-                Some(_) => format!("[[profile.{}.git]] {} confirm set", args.profile, args.url),
-                None => format!(
-                    "[[profile.{}.git]] {} confirm removed: the source's applies",
-                    args.profile, args.url
-                ),
-            };
+            let permissions = parse_permission_list("--permission", &args.permissions)?;
+            let mut changes = Vec::new();
+            if let Some(source) = &args.source {
+                changes.push(format!("source {source}"));
+            }
+            if !args.permissions.is_empty() {
+                changes.push(format!("permissions {}", args.permissions.join(",")));
+            }
+            if let Some(per) = args.per {
+                changes.push(format!("per {}", per_scope(per)));
+            }
+            match (&confirm, args.no_confirm) {
+                (Some(_), _) => changes.push("confirm set".to_owned()),
+                (None, true) => changes.push("confirm removed: the source's applies".to_owned()),
+                (None, false) => {}
+            }
+            let summary = format!("[[profile.{}.git]] {}: {}", args.profile, args.url, changes.join(", "));
             apply(ctx, args.write.dry_run, report, &summary, |doc| {
-                doc.set_rule_confirm(&args.profile, &args.url, confirm.as_ref())
+                if let Some(source) = &args.source {
+                    doc.set_rule_source(&args.profile, &args.url, source)?;
+                }
+                if !args.permissions.is_empty() {
+                    doc.set_rule_permissions(&args.profile, &args.url, &permissions)?;
+                }
+                if let Some(per) = args.per {
+                    doc.set_rule_per(&args.profile, &args.url, per_scope(per))?;
+                }
+                if confirm.is_some() || args.no_confirm {
+                    doc.set_rule_confirm(&args.profile, &args.url, confirm.as_ref())?;
+                }
+                Ok(())
+            })?;
+            Ok(())
+        }
+        RuleCommand::Move(RuleMoveArgs { profile, url, before, last: _, write }) => {
+            let place =
+                before.as_ref().map_or_else(|| "last".to_owned(), |before| format!("before {before}"));
+            let summary = format!("[[profile.{profile}.git]] {url} moved {place}");
+            apply(ctx, write.dry_run, report, &summary, |doc| {
+                doc.move_rule(profile, url, before.as_deref())
             })?;
             Ok(())
         }
@@ -403,8 +468,16 @@ pub(crate) fn confirm_setting(args: &ConfirmArgs) -> anyhow::Result<Option<Confi
         .transpose()
 }
 
+/// `--per` as the configuration's scope.
+fn per_scope(per: PerArg) -> TokenScope {
+    match per {
+        PerArg::Repo => TokenScope::Repo,
+        PerArg::Owner => TokenScope::Owner,
+    }
+}
+
 /// Profile `name`, including `unregistered`.
-fn find<'a>(config: &'a Config, name: &str) -> anyhow::Result<&'a Profile> {
+pub(crate) fn find<'a>(config: &'a Config, name: &str) -> anyhow::Result<&'a Profile> {
     if name == UNREGISTERED_PROFILE {
         return Ok(&config.unregistered);
     }
@@ -463,21 +536,22 @@ fn profile_table(config: &Config) -> String {
     out
 }
 
-/// What `profile show` prints.
+/// What `profile show` prints: its servers, then what it allows as `access` shows it.
 fn show_text(config: &Config, name: &str) -> anyhow::Result<String> {
     let profile = find(config, name)?;
-    let mut out = format!("profile     {name}\n");
-    if name == UNREGISTERED_PROFILE {
-        out.push_str("            built in, for hosts without a [server.*] entry; never tokens or gpg\n");
+    let mut out = if name == UNREGISTERED_PROFILE {
+        format!("{name}  (built in, for hosts without a [server.*] entry; never tokens or gpg)\n")
     } else {
         let servers: Vec<&str> =
             config.servers.values().filter(|s| s.profile == name).map(|s| s.name.as_str()).collect();
-        out.push_str(&format!(
-            "servers     {}\n",
-            if servers.is_empty() { "none".to_owned() } else { servers.join(", ") }
-        ));
-    }
-    out.push_str(&profile_text(config, profile));
+        let servers = if servers.is_empty() {
+            "no servers".to_owned()
+        } else {
+            format!("servers {}", servers.join(", "))
+        };
+        format!("{name}  ({servers})\n")
+    };
+    out.push_str(&super::access::profile_tree(config, profile));
     Ok(out)
 }
 
@@ -521,18 +595,38 @@ mod tests {
                         [source.github]\ntype = \"github\"\nauth = \"gh\"\n\n\
                         # for build machines\n[profile.build]\nssh = { keys = \"all\" }   # everything\n";
 
-    fn run(ctx: &Context, command: ProfileCommand) -> anyhow::Result<Report> {
-        let mut report = Report::default();
-        profile(ctx, &command, &mut report).map(|()| report)
+    /// A command, or settings as the `profile key|gpg|hops|signing` commands apply them.
+    enum Op {
+        Command(ProfileCommand),
+        Set(String, ProfileChange),
     }
 
-    fn set(name: &str, settings: &[&str], unset: &[&str]) -> ProfileCommand {
-        ProfileCommand::Set(ProfileSetArgs {
-            name: name.into(),
-            settings: settings.iter().map(|s| (*s).to_owned()).collect(),
-            unset: unset.iter().map(|s| (*s).to_owned()).collect(),
-            write: WriteArgs::default(),
-        })
+    impl From<ProfileCommand> for Op {
+        fn from(command: ProfileCommand) -> Op {
+            Op::Command(command)
+        }
+    }
+
+    fn run(ctx: &Context, op: impl Into<Op>) -> anyhow::Result<Report> {
+        let mut report = Report::default();
+        match op.into() {
+            Op::Command(command) => profile(ctx, &command, &mut report),
+            Op::Set(name, change) => {
+                change_profile(ctx, &name, &name, &change, false, &mut report, |_| Ok(()))
+            }
+        }
+        .map(|()| report)
+    }
+
+    fn set(name: &str, settings: &[&str], unset: &[&str]) -> Op {
+        Op::Set(
+            name.into(),
+            ProfileChange {
+                settings: settings.iter().map(|s| (*s).to_owned()).collect(),
+                unset: unset.iter().map(|s| (*s).to_owned()).collect(),
+                summary: None,
+            },
+        )
     }
 
     fn add_rule(profile: &str, url: &str, source: &str) -> ProfileCommand {
@@ -560,11 +654,12 @@ mod tests {
             &ctx,
             ProfileCommand::Add(ProfileAddArgs {
                 name: "dev".into(),
-                settings: vec!["ssh.keys=fido".into(), "signing=ssh".into()],
+                from: None,
                 write: WriteArgs::default(),
             }),
         )
         .unwrap();
+        run(&ctx, set("dev", &["ssh.keys=fido", "signing=ssh"], &[])).unwrap();
         run(&ctx, set("build", &["ssh.confirm=8h", "hops.ssh=false"], &[])).unwrap();
         let text = text(&ctx);
         assert!(text.contains("# for build machines\n[profile.build]\nssh = { keys = \"all\", confirm = \"8h\" }   # everything\nhops = { ssh = false }\n"), "{text}");
@@ -573,6 +668,34 @@ mod tests {
         run(&ctx, ProfileCommand::Remove(NameWriteArgs { name: "dev".into(), write: WriteArgs::default() }))
             .unwrap();
         assert_eq!(self::text(&ctx), TEXT);
+    }
+
+    #[test]
+    fn profiles_are_added_as_copies() {
+        let (_dir, ctx) = context();
+        write_config(&ctx, TEXT);
+        run(&ctx, add_rule("build", "https://github.com/a/*", "github")).unwrap();
+        let add = |name: &str, from: &str| {
+            ProfileCommand::Add(ProfileAddArgs {
+                name: name.into(),
+                from: Some(from.into()),
+                write: WriteArgs::default(),
+            })
+        };
+        let report = run(&ctx, add("build-2", "build")).unwrap();
+        assert!(report.lines[0].detail.starts_with("[profile.build-2] added as a copy of build in "));
+        let config = load_config(&ctx).unwrap();
+        assert_eq!(config.profiles["build-2"].ssh, config.profiles["build"].ssh);
+        assert_eq!(config.profiles["build-2"].git.len(), 1);
+        for (name, from, hint) in [
+            ("build-2", "build", "exists"),
+            ("x", "nope", "profile.nope"),
+            ("unregistered", "build", "built in"),
+            ("y", "unregistered", "cannot be copied"),
+        ] {
+            let message = format!("{:#}", run(&ctx, add(name, from)).unwrap_err());
+            assert!(message.contains(hint), "{hint}: {message}");
+        }
     }
 
     #[test]
@@ -587,7 +710,6 @@ mod tests {
             (set("build", &["colour=blue"], &[]), "unknown profile key"),
             (set("build", &[], &["colour"]), "unknown profile key"),
             (set("build", &["signing=ssh"], &["signing"]), "both set and unset"),
-            (set("build", &[], &[]), "nothing to set"),
             (set("nope", &["signing=ssh"], &[]), "no profile.nope"),
             (set("build", &["ssh.keys=yubikey"], &[]), "\"yubikey\" is not an [[agent.upstream]] name"),
             (set("build", &["gpg=sign"], &[]), "no [gpg] table"),
@@ -776,6 +898,9 @@ mod tests {
                 confirm: ConfirmArgs { confirm: confirm.map(str::to_owned), remember },
                 no_confirm,
                 write: WriteArgs::default(),
+                source: None,
+                permissions: Vec::new(),
+                per: None,
             }))
         };
         run(&ctx, rule_set(Some("always"), None, false)).unwrap();
@@ -787,6 +912,64 @@ mod tests {
         assert!(!text(&ctx).contains("confirm"), "{}", text(&ctx));
         let config = load_config(&ctx).unwrap();
         assert_eq!(config.profiles["build"].git[0].confirm, None);
+    }
+
+    #[test]
+    fn rules_change_source_and_move() {
+        let (_dir, ctx) = context();
+        write_config(
+            &ctx,
+            &format!("{TEXT}[source.other]\ntype = \"github\"\nauth = \"gh\"\nuser = \"x\"\n"),
+        );
+        run(&ctx, add_rule("build", "https://github.com/a/*", "github")).unwrap();
+        run(&ctx, add_rule("build", "https://github.com/*", "github")).unwrap();
+        run(
+            &ctx,
+            ProfileCommand::Rule(RuleCommand::Set(RuleSetArgs {
+                profile: "build".into(),
+                url: "https://github.com/*".into(),
+                confirm: Default::default(),
+                no_confirm: false,
+                source: Some("other".into()),
+                permissions: Vec::new(),
+                per: None,
+                write: WriteArgs::default(),
+            })),
+        )
+        .unwrap();
+        let rule_move = |before: Option<&str>| {
+            ProfileCommand::Rule(RuleCommand::Move(RuleMoveArgs {
+                profile: "build".into(),
+                url: "https://github.com/*".into(),
+                before: before.map(str::to_owned),
+                last: before.is_none(),
+                write: WriteArgs::default(),
+            }))
+        };
+        let rules = || {
+            let config = load_config(&ctx).unwrap();
+            config.profiles["build"]
+                .git
+                .iter()
+                .map(|rule| (rule.url.to_string(), rule.source.clone()))
+                .collect::<Vec<_>>()
+        };
+        let report = run(&ctx, rule_move(Some("https://github.com/a/*"))).unwrap();
+        assert!(
+            report.lines[0].detail.starts_with("[[profile.build.git]] https://github.com/* moved before")
+        );
+        let expected = |urls: [(&str, &str); 2]| {
+            urls.iter().map(|(url, source)| ((*url).to_owned(), (*source).to_owned())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rules(),
+            expected([("https://github.com/*", "other"), ("https://github.com/a/*", "github")])
+        );
+        run(&ctx, rule_move(None)).unwrap();
+        assert_eq!(
+            rules(),
+            expected([("https://github.com/a/*", "github"), ("https://github.com/*", "other")])
+        );
     }
 
     #[test]

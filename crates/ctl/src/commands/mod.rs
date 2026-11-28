@@ -27,10 +27,12 @@ mod gh_accounts;
 mod github_app;
 mod gpg;
 mod gpg_keys;
+mod grant;
 mod init;
 mod log;
 mod probe;
 mod profile;
+mod profile_parts;
 mod server;
 mod service;
 mod settings;
@@ -123,6 +125,8 @@ fn dispatch(ctx: &Context, command: Command) -> anyhow::Result<ExitCode> {
         Command::Check(args) => check(ctx, &args),
         Command::Log(args) => done(log(ctx, &args)),
         Command::Access(args) => done(access::access(ctx, &args, &mut Report::printing())),
+        Command::Grant(args) => done(grant::grant(ctx, &args, &mut Report::printing())),
+        Command::Revoke(args) => done(grant::revoke(ctx, &args, &mut Report::printing())),
         Command::Daemon(DaemonCommand::Alive) | Command::Completions(_) | Command::GenerateMan(_) => {
             unreachable!("handled before paths are discovered")
         }

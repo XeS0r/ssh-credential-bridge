@@ -15,9 +15,8 @@ The release workflow publishes the section of the tagged version as the release 
 - `profile.*.ssh.keys` takes single keys besides upstream names: a SHA256 fingerprint
   (`SHA256:…`) or a public key line, kept as its fingerprint, so a server can get
   exactly one key whichever agent holds it. A certificate counts by the key inside it.
-  `ctl profile set … ssh.keys=` also takes a `.pub` file or the comment of a key in your
-  agents and writes its fingerprint; `ctl check` warns about fingerprints no agent
-  holds.
+  `ctl profile key add` also takes a `.pub` file or the comment of a key in your agents
+  and writes its fingerprint; `ctl check` warns about fingerprints no agent holds.
 - gh sources take `user`: the gh account whose tokens servers get, through
   `gh auth token --user`, whichever account gh has active. One source per account lets
   the rules give each server its own account. `ctl source add github … --user`,
@@ -26,10 +25,9 @@ The release workflow publishes the section of the tagged version as the release 
   its host, and fails for an account gh does not have.
 - `gpg = { allow = [...], keys = [...] }` limits gpg to single keys by keygrip: other
   keys cannot be used, `HAVEKEY` and `KEYINFO` answer for them as for a missing key, and
-  the `--list` answers hold only the listed keys. `ctl profile set … gpg.keys=` also
-  takes fingerprints, key IDs and e-mail addresses and writes the keygrips of the
-  (sub)keys for the allowed operations; `ctl check` warns about keygrips no local secret
-  key has.
+  the `--list` answers hold only the listed keys. `ctl profile gpg key add` also takes
+  fingerprints, key IDs and e-mail addresses and writes the keygrips of the (sub)keys
+  for the allowed operations; `ctl check` warns about keygrips no local secret key has.
 - Approval dialogs (`confirm`) for more than whole profiles: per entry of `ssh.keys`
   (`{ key = "SHA256:…", confirm = "always" }`, `{ upstream = "fido", confirm = "8h" }`),
   for git tokens on a source and on a rule (a rule's replaces the source's; with
@@ -38,20 +36,45 @@ The release workflow publishes the section of the tagged version as the release 
   asked for before its source is used, also when it is cached; gpg is asked for before
   `PKSIGN`/`PKDECRYPT`. `hops.confirm = "shared"` lets an approval for the server cover
   hosts behind it (default `"separate"`). The dialog names what is asked for. ctl:
-  `profile set … 'ssh.confirm[ENTRY]=…'`, `gpg.confirm…=`, `hops.confirm=`,
+  `profile key confirm`, `profile gpg confirm`, `profile hops --confirm`,
   `source add|set … --confirm`, `profile rule add … --confirm [--remember]` and the new
   `profile rule set`.
 - `ctl access` shows what each server may use: ssh keys (as the running daemon sees
   them), git rules with their sources, gpg, hops and signing, each with its approval
   rule; as a tree per server, `--by key`, `--by source`, `--list` or `--json`.
+- Commands for each part of a profile: `profile key add|remove|confirm|list`,
+  `profile gpg add|remove|confirm|list`, `profile gpg key add|remove`, `profile hops`
+  and `profile signing`; `key` and `gpg` work alike (`add --all` every key,
+  `remove --all` nothing, `confirm --reset` back to the default; `key add --replace`
+  replaces the list in one change). `profile gpg add` and `grant … gpg` create `[gpg]`
+  if missing. `profile add NAME --from PROFILE` copies a profile. `profile rule set`
+  changes a rule's source, permissions and `per` too, `profile rule move` its place
+  (`--before URL`, `--last`), and `source set` a source's cache, host, references and
+  `max_permissions`. `ctl grant` and `ctl revoke` change what one server may use (ssh
+  keys, git rules, gpg); with a shared profile `--shared` changes it for every server
+  and `--own` gives the server a copy of its own.
 
 ### Changed
 
+- `ctl server show` shows only how a server is registered, as a tree: its host keys,
+  where `ForwardAgent` (and with `[agent]` `IdentityAgent`) point for it (from
+  `ssh -G`), and whether ctl manages its git config, each problem next to what it
+  concerns. `check` and `server add` name `ForwardAgent yes` or another agent, which
+  hand a server every key past its profile. What it may use is `ctl access SERVER`.
+  `ctl profile show` shows a profile as `access` does.
+- `ctl daemon alive` is no longer listed in the help; it still works.
 - A reload that changes a source now forgets remembered approvals too, as one that
   changes a profile or a server does.
 - The gpg filter refuses `SIGKEY` and `SETKEY` with anything but exactly one keygrip,
   for every profile: gpg-agent would take the first word and select a key the bridge
   cannot name. gpg itself always sends the keygrip alone.
+
+### Removed
+
+- `ctl profile set NAME KEY=VALUE…` and the settings of
+  `ctl profile add NAME KEY=VALUE…`: every setting has its own command now
+  (`profile key`, `profile gpg`, `profile hops`, `profile signing`); `ctl config edit`
+  changes several at once.
 
 ## [0.2.0] - 2026-11-23
 

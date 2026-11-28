@@ -240,10 +240,10 @@ pkgs.testers.runNixOSTest {
         expect("takes a reference", alice_out("credential-bridge-ctl source add gitlab leak --host forge --token ${token}"))
         helper = '!f() { test "$1" = get || exit 0; cat > /dev/null; echo username=token; echo password=${token}; }; f'
         alice("credential-bridge-ctl source add helper helper --helper " + shlex.quote(helper))
-        alice("credential-bridge-ctl profile add work ssh.keys=all")
+        alice("credential-bridge-ctl profile add work && credential-bridge-ctl profile key add work --all")
         alice("credential-bridge-ctl profile rule add work 'https://forge/team/*' --source forge")
         alice("credential-bridge-ctl profile rule add work 'https://forge/tools/*' --source helper")
-        alice("credential-bridge-ctl profile add limited ssh.keys=sk")
+        alice("credential-bridge-ctl profile add limited && credential-bridge-ctl profile key add limited sk")
         config = alice("cat ~/.config/credential-bridge/config.toml")
         refute("s3cret", config.replace("password=${token}", ""))
         # Dry runs and refused removals leave the file alone.
@@ -310,7 +310,12 @@ pkgs.testers.runNixOSTest {
         expect('known_host = "remote"', config)
         refute("host_keys", config)
         expect('profile = "work"', config)
-        expect("known_hosts remote: ssh-ed25519", alice("credential-bridge-ctl server show remote"))
+        show = alice("credential-bridge-ctl server show remote")
+        expect("├─ host keys  from known_hosts, entry remote\n", show)
+        expect("│  └─ ssh-ed25519  SHA256:", show)
+        refute("forge", show)
+        # No ForwardAgent yet: server show says so where it concerns.
+        expect("├─ ssh config\n│  ├─ ✗ ForwardAgent  no: the server gets no keys, tokens or gpg\n", show)
         helpers = on("remote", "git config --global --get-regexp '^credential'")
         expect("credential-bridge-remote", helpers)
         expect("usehttppath true", helpers.lower())
@@ -327,6 +332,7 @@ pkgs.testers.runNixOSTest {
         expect("running, version", out)
         expect("ForwardAgent to the proxy for remote", out)
         expect("ForwardAgent to the proxy for hop", out)
+        expect("│  ├─ ✓ ForwardAgent  ", alice("credential-bridge-ctl server show remote"))
         expect("✓ host keys            2 server(s), each with keys of its own", out)
         # check alone stays on this machine.
         refute("server remote", out)
@@ -356,7 +362,7 @@ pkgs.testers.runNixOSTest {
         fingerprint = lambda name: alice(f"ssh-keygen -lf ~/keys/id_{name}.pub").split()[1]
         config = lambda: alice("cat ~/.config/credential-bridge/config.toml")
         # A .pub file: ctl writes its fingerprint; hop sees main from upstream main as well.
-        alice("credential-bridge-ctl profile set limited ssh.keys=sk,~/keys/id_main.pub")
+        alice("credential-bridge-ctl profile key add limited ~/keys/id_main.pub")
         expect(f'keys = ["sk", "{fingerprint("main")}"]', config())
         listed = on("hop", "ssh-add -l")
         expect(" sk (", listed)
@@ -368,7 +374,7 @@ pkgs.testers.runNixOSTest {
         )
         expect("signed", on("hop", sign))
         # A comment, looked up through the daemon: only that key, not the rest of its agent.
-        alice("credential-bridge-ctl profile set limited ssh.keys=confirm")
+        alice("credential-bridge-ctl profile key add limited confirm --replace")
         expect(f'keys = ["{fingerprint("confirm")}"]', config())
         listed = on("hop", "ssh-add -l")
         expect(" confirm (", listed)
@@ -379,11 +385,11 @@ pkgs.testers.runNixOSTest {
         # A fingerprint no agent holds is not shown, and check says so.
         alice("ssh-keygen -q -t ed25519 -N ''' -C gone -f ~/keys/id_gone")
         gone = fingerprint("gone")
-        alice(f"credential-bridge-ctl profile set limited ssh.keys=sk,{gone}")
+        alice(f"credential-bridge-ctl profile key add limited sk {gone} --replace")
         expect(f"no agent holds {gone} now", alice_out("credential-bridge-ctl check"))
         refute(" gone (", on("hop", "ssh-add -l"))
         alice("rm ~/keys/id_gone ~/keys/id_gone.pub")
-        alice("credential-bridge-ctl profile set limited ssh.keys=sk")
+        alice(f"credential-bridge-ctl profile key remove limited {gone}")
         expect('keys = ["sk"]', config())
         refute(" main (", on("hop", "ssh-add -l"))
 
@@ -449,7 +455,7 @@ pkgs.testers.runNixOSTest {
         alice("gpgconf --launch gpg-agent")
         alice("credential-bridge-ctl gpg set --socket /run/user/1000/gnupg/S.gpg-agent.extra")
         # An e-mail address is written as the keygrip of the signing key.
-        alice("credential-bridge-ctl profile set limited gpg=sign gpg.keys=dev@client")
+        alice("credential-bridge-ctl profile gpg add limited sign && credential-bridge-ctl profile gpg key add limited dev@client")
         grips = alice("gpg --with-colons --with-keygrip -K dev@client | grep ^grp").split()
         expect(grips[0].strip(":").split(":")[-1], alice("cat ~/.config/credential-bridge/config.toml"))
         line = [l.strip() for l in alice("credential-bridge-ctl gpg setup hop").splitlines() if l.strip().startswith("agent-program")][0]
@@ -470,7 +476,7 @@ pkgs.testers.runNixOSTest {
         asked = lambda: client.succeed("cat /tmp/askpass.log 2>/dev/null || true")
         client.succeed("rm -f /tmp/askpass.log /tmp/askpass-deny")
         # One ssh key: sk on hop asks every time.
-        alice("credential-bridge-ctl profile set limited 'ssh.confirm[sk]=always'")
+        alice("credential-bridge-ctl profile key confirm limited always --key sk")
         expect('{ upstream = "sk", confirm = "always" }', alice("cat ~/.config/credential-bridge/config.toml"))
         sign_sk = (
             f"echo {shlex.quote(keys['sk'])} > /tmp/sk.pub && echo hello > /tmp/msg"
@@ -481,7 +487,7 @@ pkgs.testers.runNixOSTest {
         client.succeed("touch /tmp/askpass-deny")
         refute("signed", on("hop", sign_sk))
         client.succeed("rm /tmp/askpass-deny /tmp/askpass.log")
-        alice("credential-bridge-ctl profile set limited --unset 'ssh.confirm[sk]'")
+        alice("credential-bridge-ctl profile key confirm limited --reset --key sk")
         # A token: the forge source asks once per repository for an hour.
         alice("credential-bridge-ctl source set forge --confirm 1h")
         expect("password=${token}", on("remote", FILL.format("team/repo.git")))
@@ -492,7 +498,7 @@ pkgs.testers.runNixOSTest {
         refute("password=", on("remote", FILL.format("team/other.git")))
         client.succeed("rm /tmp/askpass-deny /tmp/askpass.log")
         # gpg: hop's signature with the dev key needs a dialog.
-        alice("credential-bridge-ctl profile set limited gpg.confirm=always")
+        alice("credential-bridge-ctl profile gpg confirm limited always")
         expect("BEGIN PGP SIGNATURE", on("hop", "echo hello | gpg --batch -u dev@client --clearsign"))
         expect("Allow a gpg signature?", asked())
         client.succeed("touch /tmp/askpass-deny")
@@ -508,7 +514,34 @@ pkgs.testers.runNixOSTest {
         grants = json.loads(alice("credential-bridge-ctl access --json hop"))
         assert any(g["area"] == "gpg" and g["confirm"] == "always" for g in grants), grants
         expect("└─ hop", alice("credential-bridge-ctl access --by key"))
-        alice("credential-bridge-ctl profile set limited --unset gpg.confirm && credential-bridge-ctl source set forge --no-confirm")
+        alice("credential-bridge-ctl profile gpg confirm limited --reset && credential-bridge-ctl source set forge --no-confirm")
+
+    with subtest("grant, revoke and the profile commands change what a server gets"):
+        # hop has a profile of its own: no question, no --shared or --own needed.
+        alice("credential-bridge-ctl grant hop ssh main")
+        expect(" main (", on("hop", "ssh-add -l"))
+        listed = alice("credential-bridge-ctl profile key list limited")
+        expect("server hop", listed)
+        expect("(upstream main)", listed)
+        alice("credential-bridge-ctl revoke hop ssh main")
+        refute(" main (", on("hop", "ssh-add -l"))
+        expect(" sk (", on("hop", "ssh-add -l"))
+        alice("credential-bridge-ctl profile key confirm limited 8h --key sk")
+        expect('{ upstream = "sk", confirm = "8h" }', alice("cat ~/.config/credential-bridge/config.toml"))
+        alice("credential-bridge-ctl profile key confirm limited --reset --key sk")
+        alice("credential-bridge-ctl profile rule set work 'https://forge/team/*' --confirm 1h")
+        expect("confirm 1h per repo", alice("credential-bridge-ctl access remote"))
+        alice("credential-bridge-ctl profile rule set work 'https://forge/team/*' --no-confirm")
+        # Rules are tried in order: move one first and back to the end.
+        alice("credential-bridge-ctl profile rule move work 'https://forge/tools/*' --before 'https://forge/team/*'")
+        rules = alice("credential-bridge-ctl profile rule list work")
+        assert rules.index("forge/tools/*") < rules.index("forge/team/*"), rules
+        alice("credential-bridge-ctl profile rule move work 'https://forge/tools/*' --last")
+        rules = alice("credential-bridge-ctl profile rule list work")
+        assert rules.index("forge/team/*") < rules.index("forge/tools/*"), rules
+        expect("├─ operations  sign", alice("credential-bridge-ctl profile gpg list limited"))
+        alice("credential-bridge-ctl source set forge --no-cache && credential-bridge-ctl source set forge --cache")
+        expect("password=${token}", on("remote", FILL.format("team/repo.git")))
 
     with subtest("no rule, no token; ctl server token never shows the token"):
         out = on("remote", FILL.format("other/repo.git"))

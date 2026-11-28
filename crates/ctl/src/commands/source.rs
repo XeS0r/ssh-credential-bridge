@@ -73,6 +73,26 @@ pub fn source(ctx: &Context, command: &SourceCommand, report: &mut Report) -> an
             } else if args.no_confirm {
                 changes.push("confirm removed".to_owned());
             }
+            if args.cache || args.no_cache {
+                changes.push(format!("cache = {}", args.cache));
+            }
+            if let Some(host) = &args.host {
+                changes.push(format!("host = {host}"));
+            }
+            // References only: a secret given by mistake is refused without being shown.
+            let token = args.token.as_deref().map(|token| secret_ref("--token", token)).transpose()?;
+            let private_key =
+                args.private_key.as_deref().map(|key| secret_ref("--private-key", key)).transpose()?;
+            if token.is_some() {
+                changes.push("token reference changed".to_owned());
+            }
+            if private_key.is_some() {
+                changes.push("private_key reference changed".to_owned());
+            }
+            let max_permissions = parse_permission_list("--max-permission", &args.max_permissions)?;
+            if !args.max_permissions.is_empty() {
+                changes.push(format!("max_permissions {}", args.max_permissions.join(",")));
+            }
             let summary = format!("[source.{}] {}", args.name, changes.join(", "));
             let applied = apply(ctx, args.write.dry_run, report, &summary, |doc| {
                 if args.user.is_some() || args.no_user {
@@ -80,6 +100,21 @@ pub fn source(ctx: &Context, command: &SourceCommand, report: &mut Report) -> an
                 }
                 if confirm.is_some() || args.no_confirm {
                     doc.set_source_confirm(&args.name, confirm.as_ref())?;
+                }
+                if args.cache || args.no_cache {
+                    doc.set_source_cache(&args.name, args.cache)?;
+                }
+                if let Some(host) = &args.host {
+                    doc.set_source_host(&args.name, host)?;
+                }
+                if let Some(token) = &token {
+                    doc.set_source_reference(&args.name, "token", token)?;
+                }
+                if let Some(private_key) = &private_key {
+                    doc.set_source_reference(&args.name, "private_key", private_key)?;
+                }
+                if !args.max_permissions.is_empty() {
+                    doc.set_source_max_permissions(&args.name, &max_permissions)?;
                 }
                 Ok(())
             })?;
@@ -452,6 +487,12 @@ mod tests {
                 write: WriteArgs::default(),
                 confirm: Default::default(),
                 no_confirm: false,
+                cache: false,
+                no_cache: false,
+                host: None,
+                token: None,
+                private_key: None,
+                max_permissions: Vec::new(),
             })
         };
         run(&ctx, set(Some("andre"), false)).unwrap();
@@ -493,6 +534,12 @@ mod tests {
                 confirm: crate::cli::ConfirmArgs { confirm: confirm.map(str::to_owned), remember },
                 no_confirm,
                 write: WriteArgs::default(),
+                cache: false,
+                no_cache: false,
+                host: None,
+                token: None,
+                private_key: None,
+                max_permissions: Vec::new(),
             })
         };
         run(&ctx, set(Some("8h"), Some(crate::cli::RememberArg::Rule), false)).unwrap();
@@ -508,6 +555,42 @@ mod tests {
         );
         run(&ctx, set(None, None, true)).unwrap();
         assert!(text(&ctx).starts_with(TEXT.split("\n\n[profile").next().unwrap()), "{}", text(&ctx));
+    }
+
+    #[test]
+    fn set_changes_cache_host_references_and_permissions() {
+        let (_dir, ctx) = context();
+        write_config(&ctx, TEXT);
+        let mut pat = github("ci", GithubAuth::Pat);
+        pat.token = Some("op://CI/github/credential".into());
+        run(&ctx, SourceCommand::Add(SourceAddCommand::Github(pat))).unwrap();
+        let set = SourceSetArgs {
+            name: "ci".into(),
+            user: None,
+            no_user: false,
+            confirm: Default::default(),
+            no_confirm: false,
+            cache: false,
+            no_cache: true,
+            host: Some("GHE.example.com".into()),
+            token: Some("bw://ci/token".into()),
+            private_key: None,
+            max_permissions: Vec::new(),
+            write: WriteArgs::default(),
+        };
+        run(&ctx, SourceCommand::Set(set.clone())).unwrap();
+        let config = load_config(&ctx).unwrap();
+        let ci = &config.sources["ci"];
+        assert!(!ci.cache);
+        assert!(
+            matches!(&ci.kind, SourceKind::GithubPat { host, token } if host == "ghe.example.com" && token.to_string() == "bw://ci/token")
+        );
+        // A secret instead of a reference is refused without being repeated.
+        let error =
+            run(&ctx, SourceCommand::Set(SourceSetArgs { token: Some("ghp_secret123".into()), ..set }))
+                .unwrap_err()
+                .to_string();
+        assert!(!error.contains("ghp_secret123"), "{error}");
     }
 
     #[test]

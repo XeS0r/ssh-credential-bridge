@@ -7,9 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use credential_bridge_config::host_keys::{HostKeyMap, HostKeyWarning};
 use credential_bridge_config::known_hosts::{self, KnownHosts};
-use credential_bridge_config::{
-    Config, Confirm, KeySelection, Profile, Server, ServerKeys, Signing, SourceKind,
-};
+use credential_bridge_config::{Config, Server, ServerKeys, Signing};
 use credential_bridge_platform::ssh_client::{SESSION_BIND_SINCE, parse_version_output};
 use credential_bridge_proto::agent::AgentClient;
 use credential_bridge_proto::ipc::control::{Request, Response};
@@ -25,7 +23,7 @@ use crate::cli::{
 use crate::control::ControlError;
 use crate::remote::{self, REMOTE_BINARY, RemoteShell, SshShell, SshTarget, UsedHostKey};
 use crate::report::{Line, Report, Status};
-use crate::ssh_config::{self, EffectiveSshConfig};
+use crate::ssh_config::{self, EffectiveSshConfig, Forwarding};
 
 /// `server add`: registers the server by its host keys (a new server follows its
 /// known_hosts entry, `known_host`; with `--pin` the keys known_hosts lists now are
@@ -679,13 +677,20 @@ pub(crate) fn signing_key(config: &Config, server: &str) -> Result<String, Strin
         .ok_or_else(|| format!("key {wanted} is not listed on agent.sock"))
 }
 
-/// Whether the user's ssh config forwards the proxy to `name`, from its `ssh -G` output.
-fn ssh_config_line(ctx: &Context, config: &Config, name: &str, ssh_g: &str) -> Line {
-    if EffectiveSshConfig::parse(ssh_g).forwards_to(&config.daemon.forward_socket, &ctx.paths.home) {
-        Line::ok("ssh config", format!("ForwardAgent to the proxy for {name}"))
-    } else {
-        Line::warn("ssh config", format!("no ForwardAgent to the proxy for {name}"))
-            .with_hint(format!("credential-bridge-ctl server ssh-config {name}"))
+/// Whether the user's ssh config forwards the proxy to `name`, from its `ssh -G` output,
+/// for `server add` and `check`. `ForwardAgent yes` or another socket is named, as it
+/// hands the server more than its profile.
+pub(crate) fn ssh_config_line(ctx: &Context, config: &Config, name: &str, ssh_g: &str) -> Line {
+    match EffectiveSshConfig::parse(ssh_g).forwarding(&config.daemon.forward_socket, &ctx.paths.home) {
+        Forwarding::Proxy => Line::ok("ssh config", format!("ForwardAgent to the proxy for {name}")),
+        forwarding => {
+            let why = match (&forwarding, forwarding.problem()) {
+                (Forwarding::Off, _) | (_, None) => String::new(),
+                (_, Some(problem)) => format!(" ({problem})"),
+            };
+            Line::warn("ssh config", format!("no ForwardAgent to the proxy for {name}{why}"))
+                .with_hint(format!("credential-bridge-ctl server ssh-config {name}"))
+        }
     }
 }
 
@@ -772,156 +777,134 @@ fn host_keys_summary(map: &HostKeyMap, server: &Server) -> String {
 pub fn server_show(ctx: &Context, args: &ServerNameArg) -> anyhow::Result<()> {
     let config = load_config(ctx)?;
     let server = config.servers.get(&args.name).with_context(|| format!("no [server.{}]", args.name))?;
-    print!("{}", show_text(ctx, &config, server));
+    let ssh_g = SshShell.ssh_g(&server.name).map_err(|error| error.to_string());
+    print!("{}", show_text(ctx, &config, server, &ssh_g));
     Ok(())
 }
 
-/// What `server show` prints.
-fn show_text(ctx: &Context, config: &Config, server: &Server) -> String {
-    let mut out = format!("server      {}\nprofile     {}\n", server.name, server.profile);
+/// One line of a tree and the lines below it.
+struct Node {
+    text: String,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn new(text: impl Into<String>) -> Node {
+        Node { text: text.into(), children: Vec::new() }
+    }
+
+    fn with(text: impl Into<String>, children: Vec<Node>) -> Node {
+        Node { text: text.into(), children }
+    }
+}
+
+/// `nodes` drawn below a line, each prefixed with `indent`.
+fn draw(nodes: &[Node], indent: &str, out: &mut String) {
+    for (index, node) in nodes.iter().enumerate() {
+        let last = index + 1 == nodes.len();
+        out.push_str(&format!("{indent}{} {}\n", if last { "└─" } else { "├─" }, node.text));
+        draw(&node.children, &format!("{indent}{}", if last { "   " } else { "│  " }), out);
+    }
+}
+
+/// A host key as `server show` lists it: type, then fingerprint.
+fn key_text(key: &ssh_key::PublicKey) -> String {
+    format!("{}  {}", key.algorithm(), key.fingerprint(ssh_key::HashAlg::Sha256))
+}
+
+/// The `ssh config` branch of `server show`, from `ssh -G NAME` (`ssh_g`, or why it
+/// failed): where `ForwardAgent` and `IdentityAgent` point, judged as `check` does.
+fn ssh_config_node(ctx: &Context, config: &Config, name: &str, ssh_g: &Result<String, String>) -> Node {
+    let output = match ssh_g {
+        Ok(output) => output,
+        Err(error) => {
+            let lines = error.lines().filter(|line| !line.trim().is_empty());
+            return Node::with(
+                "ssh config",
+                lines.map(|line| Node::new(format!("✗ {}", line.trim()))).collect(),
+            );
+        }
+    };
+    let home = &ctx.paths.home;
+    let shown = |value: &str| match Path::new(value).strip_prefix(home) {
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => value.to_owned(),
+    };
+    let effective = EffectiveSshConfig::parse(output);
+    let hint = || vec![Node::new(format!("→ credential-bridge-ctl server ssh-config {name}"))];
+    let forward = match effective.forwarding(&config.daemon.forward_socket, home).problem() {
+        None => Node::new(format!(
+            "✓ ForwardAgent  {}",
+            shown(effective.forward_agent.as_deref().unwrap_or_default())
+        )),
+        Some(problem) => Node::with(format!("✗ ForwardAgent  {problem}"), hint()),
+    };
+    let mut nodes = vec![forward];
+    // Like check: the own logins go through the proxy only with [agent].
+    if config.agent.is_some() {
+        nodes.push(match effective.identity_problem(&config.daemon.socket, home) {
+            None => Node::new(format!(
+                "✓ IdentityAgent  {}",
+                shown(effective.identity_agent.as_deref().unwrap_or_default())
+            )),
+            Some(problem) => Node::new(format!("⚠ IdentityAgent  {problem}")),
+        });
+    }
+    Node::with("ssh config", nodes)
+}
+
+/// What `server show` prints: how the server is registered (its host keys, the ssh
+/// config for it, whether ctl manages its git config), each problem next to what it
+/// concerns. What it may use is `access`'s.
+fn show_text(ctx: &Context, config: &Config, server: &Server, ssh_g: &Result<String, String>) -> String {
     let read = probe::HostKeys::read(config);
     let map = &read.map;
-    out.push_str(&format!("host keys   {}\n", host_keys_summary(map, server)));
-    let keys = match &server.keys {
+    let (origin, mut below, keys) = match &server.keys {
         ServerKeys::KnownHost(known) => {
+            let mut below = Vec::new();
             if known.files != known_hosts::default_files(&ctx.paths.home) {
                 let files: Vec<String> =
                     known.files.iter().map(|file| home_relative(file, &ctx.paths.home)).collect();
-                out.push_str(&format!("            from {}\n", files.join(", ")));
+                below.push(Node::new(format!("files  {}", files.join(", "))));
             }
             for (path, error) in read.unreadable(config, &server.name) {
-                out.push_str(&format!("            {}\n", probe::unreadable_text(path, error)));
+                let path = home_relative(path, &ctx.paths.home);
+                below.push(Node::new(format!("✗ {path}: {error}; skipped (ssh and the daemon skip it too)")));
             }
-            if map.followed(&server.name).is_empty() {
-                out.push_str(&format!(
-                    "            known_hosts lists no key for {}: the server is treated as unregistered\n",
-                    known.name
-                ));
-            }
-            map.followed(&server.name)
+            (format!("from known_hosts, entry {}", known.name), below, map.followed(&server.name))
         }
-        ServerKeys::Pinned(keys) => keys.as_slice(),
+        ServerKeys::Pinned(keys) => ("pinned (host_keys)".to_owned(), Vec::new(), keys.as_slice()),
     };
     for key in keys {
-        out.push_str(&format!("            {}\n", fingerprint(key)));
-    }
-    for (key, servers) in map.ambiguous() {
-        if servers.contains(&server.name.as_str()) {
-            out.push_str(&format!(
-                "            {} also belongs to {}: treated as unregistered\n",
-                fingerprint(key),
-                servers.iter().filter(|other| **other != server.name).copied().collect::<Vec<_>>().join(", ")
-            ));
-        }
-    }
-    out.push_str(&format!(
-        "git config  {}\n",
-        if server.git_config { "managed by ctl" } else { "not touched (git_config = false)" }
-    ));
-    match config.profile_for(Some(server)) {
-        Some(profile) => out.push_str(&profile_text(config, profile)),
-        None => out.push_str("the profile does not exist: the server gets nothing\n"),
-    }
-    out
-}
-
-/// What a profile allows, for `server show`.
-pub(crate) fn profile_text(config: &Config, profile: &Profile) -> String {
-    let mut out = String::new();
-    let ssh = match &profile.ssh {
-        None => "no keys".to_owned(),
-        Some(policy) => {
-            let keys = match &policy.keys {
-                KeySelection::All if config.agent.is_none() => "all keys (no [agent]: none)".to_owned(),
-                keys => keys.describe(),
-            };
-            let mut text = match policy.confirm {
-                Confirm::Remember(duration) => format!(
-                    "{keys}, confirm each use (remembered {})",
-                    credential_bridge_config::duration::format_duration(duration)
-                ),
-                Confirm::Always => format!("{keys}, confirm every signature"),
-                Confirm::Never => keys,
-            };
-            if !policy.entry_confirm.is_empty() {
-                let entries: Vec<String> = policy
-                    .entry_confirm
-                    .iter()
-                    .map(|(entry, confirm)| format!("{entry} confirm {}", confirm.describe()))
-                    .collect();
-                text.push_str(&format!("; {}", entries.join(", ")));
-            }
-            text
-        }
-    };
-    out.push_str(&format!("ssh         {ssh}\n"));
-    let gpg = match (profile.gpg.sign, profile.gpg.decrypt) {
-        (false, false) => "no",
-        (true, false) => "sign",
-        (false, true) => "decrypt",
-        (true, true) => "sign, decrypt",
-    };
-    let mut gpg = gpg.to_owned();
-    if let Some(keys) = profile.gpg.keys.as_ref().filter(|_| gpg != "no") {
-        gpg.push_str(&format!(", keys {}", keys.join(", ")));
-    }
-    // Only the operations the profile allows; the others are refused anyway.
-    let confirm = profile.gpg_confirm;
-    let asked: Vec<String> =
-        [("sign", profile.gpg.sign, confirm.sign), ("decrypt", profile.gpg.decrypt, confirm.decrypt)]
+        let shared: Vec<Node> = map
+            .ambiguous()
             .into_iter()
-            .filter(|(_, allowed, _)| *allowed)
-            .map(|(operation, _, confirm)| format!("{operation} {}", confirm.describe()))
+            .filter(|(other, servers)| *other == key && servers.contains(&server.name.as_str()))
+            .map(|(_, servers)| {
+                let others: Vec<&str> =
+                    servers.iter().filter(|other| **other != server.name).copied().collect();
+                Node::new(format!("✗ also belongs to {}: treated as unregistered", others.join(", ")))
+            })
             .collect();
-    let any = (profile.gpg.sign && confirm.sign != Confirm::Never)
-        || (profile.gpg.decrypt && confirm.decrypt != Confirm::Never);
-    if any {
-        gpg.push_str(&format!("; confirm {}", asked.join(", ")));
+        below.push(Node::with(key_text(key), shared));
     }
-    out.push_str(&format!("gpg         {gpg}\n"));
-    let hops: Vec<&str> = [("ssh", profile.hops.ssh), ("git", profile.hops.git), ("gpg", profile.hops.gpg)]
-        .into_iter()
-        .filter_map(|(name, on)| on.then_some(name))
-        .collect();
-    let shared = if profile.hops.confirm == credential_bridge_config::HopConfirm::Shared && !hops.is_empty() {
-        "; approvals shared with the server"
-    } else {
-        ""
-    };
-    out.push_str(&format!(
-        "hops        {}{shared}\n",
-        if hops.is_empty() { "nothing".to_owned() } else { hops.join(", ") }
-    ));
-    if profile.signing == Some(Signing::Ssh) {
-        out.push_str("signing     ssh (git commits signed through the agent)\n");
+    if keys.is_empty() {
+        below.push(Node::new("✗ no key listed: the server is treated as unregistered"));
     }
-    if profile.git.is_empty() {
-        out.push_str("git         no rules: no tokens\n");
+    let mut nodes = vec![
+        Node::with(format!("host keys  {origin}"), below),
+        ssh_config_node(ctx, config, &server.name, ssh_g),
+        Node::new(format!(
+            "git config  {}",
+            if server.git_config { "managed by ctl" } else { "not touched (git_config = false)" }
+        )),
+    ];
+    if config.profile_for(Some(server)).is_none() {
+        nodes
+            .push(Node::new(format!("✗ profile {} does not exist: the server gets nothing", server.profile)));
     }
-    for (index, rule) in profile.git.iter().enumerate() {
-        let source = config.sources.get(&rule.source);
-        let mut line = format!(
-            "{:<12}{} -> {} ({})",
-            if index == 0 { "git" } else { "" },
-            rule.url,
-            rule.source,
-            source.map_or("?", |source| source.kind.describe())
-        );
-        if !rule.permissions.is_empty() {
-            let permissions: Vec<String> =
-                rule.permissions.iter().map(|(name, access)| format!("{name}={}", access.as_str())).collect();
-            line.push_str(&format!(" {}", permissions.join(",")));
-        }
-        if source.is_some_and(|source| matches!(source.kind, SourceKind::GithubApp { .. })) {
-            line.push_str(&format!(" per {}", rule.per));
-        }
-        let confirm = config.token_confirm(rule);
-        if confirm.confirm != Confirm::Never {
-            line.push_str(&format!(" confirm {}", confirm.describe()));
-        }
-        out.push_str(&line);
-        out.push('\n');
-    }
+    let mut out = format!("{}  (profile {})\n", server.name, server.profile);
+    draw(&nodes, "", &mut out);
     out
 }
 
@@ -1118,7 +1101,7 @@ mod tests {
 
     /// The confirm of gpg operations the profile does not allow is not shown.
     #[test]
-    fn profile_text_shows_confirm_of_allowed_gpg_operations_only() {
+    fn access_shows_confirm_of_allowed_gpg_operations_only() {
         let (_dir, ctx) = context();
         let config = Config::parse(
             "version = 2\n[gpg]\n[profile.s]\ngpg = { allow = [\"sign\"], confirm = \"8h\" }\n\
@@ -1127,34 +1110,112 @@ mod tests {
             &ctx.paths,
         )
         .unwrap();
-        let sign = profile_text(&config, &config.profiles["s"]);
-        assert!(sign.contains("gpg         sign; confirm sign 8h\n"), "{sign}");
-        let decrypt = profile_text(&config, &config.profiles["d"]);
-        assert!(decrypt.contains("gpg         decrypt\n"), "a confirm only for sign is not shown: {decrypt}");
         let grants = crate::commands::access::grants(&config, &[], &mut |_| None);
         let gpg: Vec<&str> =
             grants.iter().filter(|grant| grant.area == "gpg").map(|grant| grant.confirm.as_str()).collect();
         assert_eq!(gpg, ["never", "8h"], "access: d (decrypt never), s (sign 8h)");
     }
 
-    /// `server show` and `profile show` name upstreams and single keys.
+    /// `profile show` names upstreams and single keys, as `access` does.
     #[test]
-    fn profile_text_names_single_keys() {
+    fn profile_tree_names_single_keys() {
         let (_dir, ctx) = context();
         let fingerprint = credential_bridge_config::KeyEntry::parse(&test_key(1)).unwrap().to_string();
         let base = "version = 2\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n[profile.p]\n";
         for (keys, expected) in [
             (
                 format!("[\"fido\", \"{fingerprint}\"]"),
-                format!("ssh         keys of fido, key {fingerprint}\n"),
+                vec!["fido  [every key".to_owned(), format!("{fingerprint}  [single key")],
             ),
-            (format!("[\"{fingerprint}\"]"), format!("ssh         key {fingerprint}\n")),
-            ("[]".to_owned(), "ssh         no keys\n".to_owned()),
+            (format!("[\"{fingerprint}\"]"), vec![format!("{fingerprint}  [single key")]),
+            ("[]".to_owned(), vec!["no keys".to_owned()]),
         ] {
             let config = Config::parse(&format!("{base}ssh = {{ keys = {keys} }}\n"), &ctx.paths).unwrap();
-            let text = profile_text(&config, &config.profiles["p"]);
-            assert!(text.contains(&expected), "{keys}: {text}");
+            let text = crate::commands::access::profile_tree(&config, &config.profiles["p"]);
+            for expected in expected {
+                assert!(text.contains(&expected), "{keys}: {expected}: {text}");
+            }
         }
+    }
+
+    /// The ssh config branch: where ForwardAgent and IdentityAgent point, with the fix.
+    #[test]
+    fn show_judges_the_ssh_config() {
+        let (_dir, ctx) = context();
+        write_config(
+            &ctx,
+            &format!(
+                "{CONFIG}\n[agent]\n\n[server.one]\nhost_keys = [\"{}\"]\nprofile = \"dev\"\n",
+                test_key(3)
+            ),
+        );
+        let config = load_config(&ctx).unwrap();
+        let home = ctx.paths.home.display().to_string();
+        let forward = config.daemon.forward_socket.display().to_string();
+        let agent = config.daemon.socket.display().to_string();
+        let show = |ssh_g: Result<String, String>| show_text(&ctx, &config, &config.servers["one"], &ssh_g);
+        let good = show(Ok(format!("forwardagent {forward}\nidentityagent {agent}\n")));
+        let tilde = |path: &str| path.replacen(&home, "~", 1);
+        assert!(
+            good.contains(&format!(
+                "├─ ssh config\n│  ├─ ✓ ForwardAgent  {}\n│  └─ ✓ IdentityAgent  {}\n└─ git config",
+                tilde(&forward),
+                tilde(&agent)
+            )),
+            "{good}"
+        );
+        let yes = show(Ok("forwardagent yes\n".into()));
+        assert!(
+            yes.contains(
+                "│  ├─ ✗ ForwardAgent  yes: forwards the agent of your own logins (every key), past the server's profile\n\
+                 │  │  └─ → credential-bridge-ctl server ssh-config one\n\
+                 │  └─ ⚠ IdentityAgent  not set: your own logins bypass the proxy\n"
+            ),
+            "{yes}"
+        );
+        let off = show(Ok(String::new()));
+        assert!(off.contains("✗ ForwardAgent  no: the server gets no keys, tokens or gpg"), "{off}");
+        let failed = show(Err("ssh -G one failed: Bad configuration option".into()));
+        assert!(
+            failed.contains("├─ ssh config\n│  └─ ✗ ssh -G one failed: Bad configuration option\n"),
+            "{failed}"
+        );
+        let lines = show(Err("ssh -G one failed:\nline 3: Bad configuration option\n\nterminating\n".into()));
+        assert!(
+            lines.contains(
+                "├─ ssh config\n│  ├─ ✗ ssh -G one failed:\n│  ├─ ✗ line 3: Bad configuration option\n\
+                 │  └─ ✗ terminating\n└─ git config"
+            ),
+            "{lines}"
+        );
+        // Without [agent], the own logins are not the bridge's business, as in check.
+        let mut no_agent = config.clone();
+        no_agent.agent = None;
+        let plain = show_text(&ctx, &no_agent, &no_agent.servers["one"], &Ok("forwardagent yes\n".into()));
+        assert!(!plain.contains("IdentityAgent"), "{plain}");
+    }
+
+    /// A host key that belongs to two servers is marked at the key.
+    #[test]
+    fn show_marks_shared_host_keys() {
+        let (_dir, ctx) = context();
+        let ssh = ctx.paths.home.join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("known_hosts"), format!("one,two {}\n", test_key(3))).unwrap();
+        write_config(
+            &ctx,
+            &format!(
+                "{CONFIG}\n[server.one]\nknown_host = \"one\"\nprofile = \"dev\"\n\
+                 [server.two]\nknown_host = \"two\"\nprofile = \"dev\"\n"
+            ),
+        );
+        let config = load_config(&ctx).unwrap();
+        let show = show_text(&ctx, &config, &config.servers["one"], &Ok(String::new()));
+        assert!(
+            show.contains("│  └─ ssh-ed25519  SHA256:")
+                && show.contains("│     └─ ✗ also belongs to two: treated as unregistered\n"),
+            "{show}"
+        );
     }
 
     const CONFIG: &str = r#"# my configuration
@@ -1481,8 +1542,13 @@ ssh = { keys = "all", confirm = "8h" }
             "{text}"
         );
         let config = load_config(&ctx).unwrap();
-        let show = show_text(&ctx, &config, &config.servers["box"]);
-        assert!(show.contains("host keys   known_hosts [box.example]:2222: ssh-ed25519\n            from ~/.ssh/work_hosts\n"), "{show}");
+        let show = show_text(&ctx, &config, &config.servers["box"], &Ok(String::new()));
+        assert!(
+            show.contains(
+                "├─ host keys  from known_hosts, entry [box.example]:2222\n│  ├─ files  ~/.ssh/work_hosts\n│  └─ ssh-ed25519  SHA256:"
+            ),
+            "{show}"
+        );
     }
 
     #[test]
@@ -1909,13 +1975,12 @@ ssh = { keys = "all", confirm = "8h" }
             )),
             "{list}"
         );
-        let show = show_text(&ctx, &config, &config.servers["old"]);
+        let show = show_text(&ctx, &config, &config.servers["old"], &Ok(String::new()));
         assert!(
-            show.contains(&format!(
-                "            cannot read {}: not a regular file; skipped (ssh and the daemon skip it too)\n\
-                 \x20           known_hosts lists no key for old: the server is treated as unregistered\n",
-                locked.display()
-            )),
+            show.contains(
+                "│  ├─ ✗ ~/locked: not a regular file; skipped (ssh and the daemon skip it too)\n\
+                 │  └─ ✗ no key listed: the server is treated as unregistered\n"
+            ),
             "{show}"
         );
 
@@ -1952,21 +2017,18 @@ ssh = { keys = "all", confirm = "8h" }
              devbox       dev      pinned: ssh-ed25519\n"
         );
 
-        let show = show_text(&ctx, &config, &config.servers["buildserver"]);
+        let show = show_text(&ctx, &config, &config.servers["buildserver"], &Ok(String::new()));
         assert!(
-            show.contains(
-                "host keys   known_hosts buildserver: ssh-ed25519\n            ssh-ed25519 SHA256:"
+            show.starts_with(
+                "buildserver  (profile build)\n├─ host keys  from known_hosts, entry buildserver\n│  └─ ssh-ed25519  SHA256:"
             ),
             "{show}"
         );
-        assert!(show.contains("git         https://github.com/my-org/* -> github (github (gh))"), "{show}");
-        assert!(show.contains("hops        ssh"));
-        let show = show_text(&ctx, &config, &config.servers["devbox"]);
-        assert!(show.contains("host keys   pinned: ssh-ed25519\n            ssh-ed25519 SHA256:"), "{show}");
-        assert!(
-            show.contains("ssh         all keys (no [agent]: none), confirm each use (remembered 8h)"),
-            "{show}"
-        );
+        assert!(show.ends_with("\n└─ git config  managed by ctl\n"), "{show}");
+        // What the server may use is access's.
+        assert!(!show.contains("github") && !show.contains("hops"), "{show}");
+        let show = show_text(&ctx, &config, &config.servers["devbox"], &Ok(String::new()));
+        assert!(show.contains("├─ host keys  pinned (host_keys)\n│  └─ ssh-ed25519  SHA256:"), "{show}");
 
         let shell = shell_for(&ctx, "devbox", 8);
         let args = ServerRemoveArgs { name: "devbox".into(), remote: true, dry_run: false };

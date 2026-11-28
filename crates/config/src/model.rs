@@ -611,7 +611,7 @@ impl KeySelection {
     }
 
     /// The entries as written to the configuration: `all`, `none`, or e.g.
-    /// `fido,SHA256:…` (what `ctl profile set … ssh.keys=` takes).
+    /// `fido,SHA256:…` (what `ctl profile key add` takes).
     pub fn to_setting(&self) -> String {
         match self {
             KeySelection::All => "all".to_owned(),

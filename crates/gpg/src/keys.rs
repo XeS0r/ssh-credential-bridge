@@ -34,7 +34,17 @@ pub fn words(args: &[u8]) -> impl Iterator<Item = &[u8]> {
 /// Whether the arguments ask for a list: `--list` (also `--list=N`) or, for `KEYINFO`,
 /// `--ssh-list`.
 pub fn wants_list(args: &[u8]) -> bool {
-    words(args).any(|word| word == b"--list" || word.starts_with(b"--list=") || word == b"--ssh-list")
+    words(args).any(is_list_option)
+}
+
+/// Like [`wants_list`], but only the leading options count, as `KEYINFO` in gpg-agent
+/// reads them: `KEYINFO <keygrip> --list` asks for that one key.
+pub fn leading_list(args: &[u8]) -> bool {
+    words(args).take_while(|word| word.starts_with(b"--")).any(is_list_option)
+}
+
+fn is_list_option(word: &[u8]) -> bool {
+    word == b"--list" || word.starts_with(b"--list=") || word == b"--ssh-list"
 }
 
 /// Which list answer [`filter_list`] trims.
@@ -131,6 +141,9 @@ mod tests {
         assert!(wants_list(b"--data --list=1000"));
         assert!(wants_list(b"--ssh-list"));
         assert!(!wants_list(b"--with-ssh 0123"));
+        assert!(leading_list(b"--data --list"));
+        assert!(!leading_list(b"0123 --list"));
+        assert!(!leading_list(b"--with-ssh 0123 --ssh-list"));
         assert_eq!(words(b"  a\tb  c ").collect::<Vec<_>>(), [b"a".as_slice(), b"b", b"c"]);
     }
 

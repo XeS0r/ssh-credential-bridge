@@ -34,7 +34,7 @@ pub(crate) struct Grant {
 }
 
 /// The keys of one server as the daemon reports them, or why there are none.
-type DaemonKeys = Result<Vec<KeyInfo>, String>;
+pub(crate) type DaemonKeys = Result<Vec<KeyInfo>, String>;
 
 /// Runs `access`.
 pub fn access(ctx: &Context, args: &AccessArgs, report: &mut Report) -> anyhow::Result<()> {
@@ -49,18 +49,7 @@ pub fn access(ctx: &Context, args: &AccessArgs, report: &mut Report) -> anyhow::
         if args.offline {
             return None;
         }
-        let answer = connect(&daemon_config(ctx, Some(&config)), CONTROL_TIMEOUT)
-            .map_err(|error| error.to_string())
-            .and_then(|mut client| {
-                match client
-                    .request(&Request::Keys { server: Some(server.to_owned()) })
-                    .map_err(|e| e.to_string())?
-                {
-                    Response::Keys(keys) => Ok(keys),
-                    Response::Error(error) => Err(error.message),
-                    _ => Err("unexpected answer".to_owned()),
-                }
-            });
+        let answer = daemon_keys(ctx, &config, server);
         if let Err(why) = &answer {
             note.get_or_insert_with(|| why.clone());
         }
@@ -98,6 +87,20 @@ pub fn access(ctx: &Context, args: &AccessArgs, report: &mut Report) -> anyhow::
     };
     report.show(&text);
     Ok(())
+}
+
+/// The keys the daemon would show `server` now, or why it did not say.
+pub(crate) fn daemon_keys(ctx: &Context, config: &Config, server: &str) -> DaemonKeys {
+    connect(&daemon_config(ctx, Some(config)), CONTROL_TIMEOUT).map_err(|error| error.to_string()).and_then(
+        |mut client| match client
+            .request(&Request::Keys { server: Some(server.to_owned()) })
+            .map_err(|error| error.to_string())?
+        {
+            Response::Keys(keys) => Ok(keys),
+            Response::Error(error) => Err(error.message),
+            _ => Err("unexpected answer".to_owned()),
+        },
+    )
 }
 
 /// Everything the servers named in `only` (all if empty; `unregistered` for hosts
@@ -328,32 +331,46 @@ fn tree_by_server(config: &Config, grants: &[Grant]) -> String {
         let own: Vec<&Grant> = grants.iter().filter(|grant| grant.server == *server).collect();
         out.push_str(&server_header(config, server, &own[0].profile));
         out.push('\n');
-        let mut areas: Vec<&str> = Vec::new();
-        for grant in &own {
-            if !areas.contains(&grant.area) {
-                areas.push(grant.area);
-            }
+        out.push_str(&areas_tree(&own));
+    }
+    out
+}
+
+/// What `profile` gives a server, as `access` shows it below the server: area → grants.
+/// The ssh keys are the configured entries.
+pub(crate) fn profile_tree(config: &Config, profile: &Profile) -> String {
+    let grants = profile_grants(config, &profile.name, profile, None);
+    areas_tree(&grants.iter().collect::<Vec<_>>())
+}
+
+/// The areas of one server's grants as a tree.
+fn areas_tree(own: &[&Grant]) -> String {
+    let mut out = String::new();
+    let mut areas: Vec<&str> = Vec::new();
+    for grant in own {
+        if !areas.contains(&grant.area) {
+            areas.push(grant.area);
         }
-        for (area_index, area) in areas.iter().enumerate() {
-            let last_area = area_index + 1 == areas.len();
-            let (branch, indent) = if last_area { ("└─", "   ") } else { ("├─", "│  ") };
-            let rows: Vec<&&Grant> = own.iter().filter(|grant| grant.area == *area).collect();
-            if rows.len() == 1 && matches!(*area, "hops" | "signing") {
-                let grant = rows[0];
-                out.push_str(&format!(
-                    "{branch} {area}  {}  ({}; approvals {})\n",
-                    grant.item, grant.via, grant.confirm
-                ));
-                continue;
-            }
-            out.push_str(&format!("{branch} {area}\n"));
-            for (row_index, grant) in rows.iter().enumerate() {
-                let leaf = if row_index + 1 == rows.len() { "└─" } else { "├─" };
-                out.push_str(&format!(
-                    "{indent}{leaf} {}  [{}]  confirm {}\n",
-                    grant.item, grant.via, grant.confirm
-                ));
-            }
+    }
+    for (area_index, area) in areas.iter().enumerate() {
+        let last_area = area_index + 1 == areas.len();
+        let (branch, indent) = if last_area { ("└─", "   ") } else { ("├─", "│  ") };
+        let rows: Vec<&&Grant> = own.iter().filter(|grant| grant.area == *area).collect();
+        if rows.len() == 1 && matches!(*area, "hops" | "signing") {
+            let grant = rows[0];
+            out.push_str(&format!(
+                "{branch} {area}  {}  ({}; approvals {})\n",
+                grant.item, grant.via, grant.confirm
+            ));
+            continue;
+        }
+        out.push_str(&format!("{branch} {area}\n"));
+        for (row_index, grant) in rows.iter().enumerate() {
+            let leaf = if row_index + 1 == rows.len() { "└─" } else { "├─" };
+            out.push_str(&format!(
+                "{indent}{leaf} {}  [{}]  confirm {}\n",
+                grant.item, grant.via, grant.confirm
+            ));
         }
     }
     out

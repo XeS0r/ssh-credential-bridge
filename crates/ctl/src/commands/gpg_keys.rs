@@ -1,4 +1,4 @@
-//! The secret keys of the local gpg, for `profile set … gpg.keys=` and `check`
+//! The secret keys of the local gpg, for `profile gpg key add|remove` and `check`
 //! (`gpg --list-secret-keys --with-colons --with-keygrip`). gpg-agent names keys by
 //! keygrip; people know fingerprints, key IDs and e-mail addresses, which are resolved
 //! here into the keygrips of the (sub)keys that can do what the profile allows.
@@ -174,7 +174,8 @@ pub(crate) fn resolve(
 fn chosen(key: &GpgKey, entry: &str, sign: bool, decrypt: bool) -> anyhow::Result<Vec<String>> {
     if !sign && !decrypt {
         bail!(
-            "set gpg=sign and/or decrypt first (or in the same command), so ctl knows which subkeys {entry:?} stands for"
+            "allow sign and/or decrypt first, so ctl knows which subkeys {entry:?} stands for: \
+             credential-bridge-ctl profile gpg add PROFILE sign|decrypt"
         );
     }
     let keygrips = key.keygrips_for(sign, decrypt);
@@ -261,7 +262,7 @@ uid:u::::1700000000::HASH::Work <andre@work.example>::::::::::0:
         for (entry, sign, decrypt, hint) in [
             ("andre", true, false, "matches 2 keys"),
             ("nobody@example.com", true, false, "gpg has no secret key"),
-            ("andre@example.com", false, false, "set gpg=sign and/or decrypt first"),
+            ("andre@example.com", false, false, "profile gpg add PROFILE sign|decrypt"),
         ] {
             let error = resolve(entry, sign, decrypt, &all, &mut query).unwrap_err().to_string();
             assert!(error.contains(hint), "{entry}: {error}");

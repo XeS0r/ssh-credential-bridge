@@ -153,7 +153,7 @@ impl ConfirmSetting {
     }
 }
 
-/// A profile field `profile set` can change.
+/// A profile field ctl can change (`profile key|gpg|hops|signing`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileKey {
     /// `ssh.keys`.
@@ -948,8 +948,8 @@ impl ConfigDocument {
         self.table_like(&["agent"]).and_then(|agent| string_in(agent, "add_to")).map(str::to_owned)
     }
 
-    /// Profiles whose `ssh.keys` list names `upstream`, with the list.
-    fn profiles_showing(&self, upstream: &str) -> Vec<(String, Vec<String>)> {
+    /// Profiles whose `ssh.keys` list names `upstream`.
+    fn profiles_showing(&self, upstream: &str) -> Vec<String> {
         let mut found = Vec::new();
         for name in self.names("profile") {
             let Some(keys) = self
@@ -959,12 +959,9 @@ impl ConfigDocument {
             else {
                 continue;
             };
-            // Strings and `{ key|upstream = …, confirm = … }` tables alike, as the
-            // configuration writes them (`SHA256:…` for keys).
-            let keys: Vec<String> =
-                keys.iter().filter_map(key_entry_of).map(|entry| entry.to_string()).collect();
-            if keys.iter().any(|key| key == upstream) {
-                found.push((name, keys));
+            // Strings and `{ upstream = …, confirm = … }` tables alike.
+            if keys.iter().filter_map(key_entry_of).any(|entry| entry.to_string() == upstream) {
+                found.push(name);
             }
         }
         found
@@ -1056,16 +1053,12 @@ impl ConfigDocument {
             users.push("agent.add_to".to_owned());
             fixes.push("credential-bridge-ctl agent set --add-to OTHER (or --no-add-to)".to_owned());
         }
-        for (profile, keys) in self.profiles_showing(name) {
+        for profile in self.profiles_showing(name) {
             users.push(format!("profile.{profile}.ssh.keys"));
-            // Every other entry, keys as fingerprints (a key line's comment may hold a
-            // comma); `ssh.keys=` keeps their own confirm.
-            let rest: Vec<String> = keys.iter().filter(|key| *key != name).cloned().collect();
-            let value = if rest.is_empty() { "none".to_owned() } else { rest.join(",") };
             fixes.push(format!(
-                "credential-bridge-ctl profile set {} ssh.keys={}",
+                "credential-bridge-ctl profile key remove {} {}",
                 shell_word(&profile),
-                shell_word(&value)
+                shell_word(name)
             ));
         }
         if !users.is_empty() {
@@ -1237,6 +1230,62 @@ impl ConfigDocument {
         Ok(())
     }
 
+    /// Sets (`Some`) or removes (`None`) the key `key` (`host`, `token`, `private_key`,
+    /// `max_permissions`, …) of `[source.<name>]`. Whether the source takes it is checked
+    /// when the document is validated.
+    fn set_source_field(&mut self, name: &str, key: &str, value: Option<Value>) -> Result<(), EditError> {
+        let source = self
+            .table_like_mut(&["source", name])
+            .ok_or_else(|| EditError::NotFound { table: format!("source.{name}") })?;
+        match value {
+            Some(value) => set_value(source, key, value),
+            None => {
+                source.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the `host` of `[source.<name>]` (lower case; `github.com` is written as no
+    /// host, the default of GitHub sources).
+    pub fn set_source_host(&mut self, name: &str, host: &str) -> Result<(), EditError> {
+        let host = host.to_ascii_lowercase();
+        let github = self
+            .table_like(&["source", name])
+            .is_some_and(|source| string_in(source, "type") == Some("github"));
+        let value = (!(github && host == crate::load::GITHUB_HOST)).then(|| host.as_str().into());
+        self.set_source_field(name, "host", value)
+    }
+
+    /// Sets the secret reference `token` or `private_key` of `[source.<name>]`.
+    pub fn set_source_reference(
+        &mut self,
+        name: &str,
+        key: &str,
+        reference: &SecretRef,
+    ) -> Result<(), EditError> {
+        if !matches!(key, "token" | "private_key") {
+            return Err(EditError::Value {
+                key: format!("source.{name}.{key}"),
+                message: "only token and private_key hold references".to_owned(),
+            });
+        }
+        self.set_source_field(name, key, Some(reference.to_string().into()))
+    }
+
+    /// Replaces the `max_permissions` of the GitHub App source `[source.<name>]`.
+    pub fn set_source_max_permissions(
+        &mut self,
+        name: &str,
+        permissions: &Permissions,
+    ) -> Result<(), EditError> {
+        self.set_source_field(
+            name,
+            "max_permissions",
+            Some(Value::InlineTable(permissions_table(permissions))),
+        )
+    }
+
     /// Sets (`Some`) or removes (`None`) the `confirm` of `[source.<name>]`.
     pub fn set_source_confirm(
         &mut self,
@@ -1268,6 +1317,46 @@ impl ConfigDocument {
 
     // ── [profile.*] ────────────────────────────────────────────────────────────────
 
+    /// Refuses `name` for a new profile: `unregistered` is built in, and the name must be
+    /// free.
+    fn new_profile_name(&self, name: &str) -> Result<(), EditError> {
+        if name == UNREGISTERED_PROFILE {
+            return Err(EditError::Value {
+                key: format!("profile.{name}"),
+                message: "profile.unregistered is built in; change it with \
+                          credential-bridge-ctl profile key|hops unregistered …"
+                    .to_owned(),
+            });
+        }
+        if self.has("profile", name) {
+            return Err(EditError::Exists { table: format!("profile.{name}") });
+        }
+        Ok(())
+    }
+
+    /// Adds `[profile.<to>]` as a copy of `[profile.<from>]`, its git rules included.
+    pub fn copy_profile(&mut self, from: &str, to: &str) -> Result<(), EditError> {
+        self.new_profile_name(to)?;
+        // Its table holds only what differs from its own built-in defaults, which no
+        // other profile has; a copy would get looser than the original.
+        if from == UNREGISTERED_PROFILE {
+            return Err(EditError::Value {
+                key: format!("profile.{to}"),
+                message: "profile.unregistered is built in with defaults of its own and cannot be copied; \
+                          add an empty profile and give it what it needs"
+                    .to_owned(),
+            });
+        }
+        let item = self
+            .table_like(&["profile"])
+            .and_then(|profiles| profiles.get(from))
+            .cloned()
+            .ok_or_else(|| EditError::NotFound { table: format!("profile.{from}") })?;
+        let profiles = self.parent_table("profile")?;
+        profiles.insert(to, item);
+        Ok(())
+    }
+
     /// Removes the `confirm` of the entry `entry` of `ssh.keys` in profile `name` (it
     /// takes `ssh.confirm` again); the entry is written as a string again.
     pub fn unset_entry_confirm(&mut self, name: &str, entry: &str) -> Result<(), EditError> {
@@ -1281,17 +1370,7 @@ impl ConfigDocument {
     /// Adds an empty `[profile.<name>]` (a profile without `ssh` shows no keys and has
     /// no rules). `unregistered` is built in and cannot be added.
     pub fn add_profile(&mut self, name: &str) -> Result<(), EditError> {
-        if name == UNREGISTERED_PROFILE {
-            return Err(EditError::Value {
-                key: format!("profile.{name}"),
-                message: "profile.unregistered is built in; change it with \
-                          credential-bridge-ctl profile set unregistered KEY=VALUE"
-                    .to_owned(),
-            });
-        }
-        if self.has("profile", name) {
-            return Err(EditError::Exists { table: format!("profile.{name}") });
-        }
+        self.new_profile_name(name)?;
         let profiles = self.parent_table("profile")?;
         profiles.insert(name, Item::Table(Table::new()));
         Ok(())
@@ -1348,7 +1427,13 @@ impl ConfigDocument {
             None => set_value(profile, outer, setting.value.clone()),
             Some(inner) => {
                 if profile.get(outer).is_none() {
-                    profile.insert(outer, Item::Value(Value::InlineTable(InlineTable::new())));
+                    let mut table = InlineTable::new();
+                    // A profile without ssh shows no keys; `keys = []` says the same and
+                    // lets ssh hold its confirm.
+                    if setting.key == ProfileKey::SshConfirm {
+                        table.insert("keys", Value::Array(toml_edit::Array::new()));
+                    }
+                    profile.insert(outer, Item::Value(Value::InlineTable(table)));
                 }
                 let inline = profile.get(outer).is_some_and(Item::is_inline_table);
                 let table = profile
@@ -1505,6 +1590,102 @@ impl ConfigDocument {
         Ok(())
     }
 
+    /// Sets (`Some`) or removes (`None`) the key `key` (`source`, `permissions`, `per`) of
+    /// the git rule `url` of `profile`. Whether the result is valid is checked when the
+    /// document is validated.
+    fn set_rule_field(
+        &mut self,
+        profile: &str,
+        url: &str,
+        key: &str,
+        value: Option<Value>,
+    ) -> Result<(), EditError> {
+        let not_found = || EditError::NotFound { table: format!("profile.{profile}.git rule {url}") };
+        let location = format!("profile.{profile}.git");
+        let profile_table = self.profile_mut(profile)?;
+        let Some(item) = profile_table.get_mut("git") else { return Err(not_found()) };
+        let git = item.as_array_of_tables_mut().ok_or_else(|| unsupported(location))?;
+        let rule = git.iter_mut().find(|rule| string_in(*rule, "url") == Some(url)).ok_or_else(not_found)?;
+        match value {
+            Some(value) => set_value(rule, key, value),
+            None => {
+                rule.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Changes the `source` of the git rule `url` of `profile`.
+    pub fn set_rule_source(&mut self, profile: &str, url: &str, source: &str) -> Result<(), EditError> {
+        self.set_rule_field(profile, url, "source", Some(source.into()))
+    }
+
+    /// Replaces the `permissions` of the git rule `url` of `profile` (empty: removed).
+    pub fn set_rule_permissions(
+        &mut self,
+        profile: &str,
+        url: &str,
+        permissions: &Permissions,
+    ) -> Result<(), EditError> {
+        let value = (!permissions.is_empty()).then(|| Value::InlineTable(permissions_table(permissions)));
+        self.set_rule_field(profile, url, "permissions", value)
+    }
+
+    /// Sets the `per` of the git rule `url` of `profile`.
+    pub fn set_rule_per(&mut self, profile: &str, url: &str, per: TokenScope) -> Result<(), EditError> {
+        self.set_rule_field(profile, url, "per", Some(per.as_str().into()))
+    }
+
+    /// Moves the git rule `url` of `profile` before the rule `before`, or after every
+    /// other rule with `None` (rules are tried in order, the first match wins).
+    pub fn move_rule(&mut self, profile: &str, url: &str, before: Option<&str>) -> Result<(), EditError> {
+        let missing = |url: &str| EditError::NotFound { table: format!("profile.{profile}.git rule {url}") };
+        let location = format!("profile.{profile}.git");
+        let profile_table = self.profile_mut(profile)?;
+        let Some(item) = profile_table.get_mut("git") else { return Err(missing(url)) };
+        let git = item.as_array_of_tables_mut().ok_or_else(|| unsupported(location))?;
+        let from =
+            git.iter().position(|rule| string_in(rule, "url") == Some(url)).ok_or_else(|| missing(url))?;
+        if before == Some(url) {
+            return Ok(());
+        }
+        if let Some(before) = before
+            && !git.iter().any(|rule| string_in(rule, "url") == Some(before))
+        {
+            return Err(missing(before));
+        }
+        // Tables keep their place in the document, and so do the tables nested in a
+        // rule (`[profile.x.git.permissions]`). The places are handed out again in the
+        // new order, a rule's nested tables right after the rule, so every table stays
+        // with its rule.
+        let blocks: Vec<Vec<isize>> = git.iter().map(table_places).collect();
+        let mut places: Vec<isize> = blocks.iter().flatten().copied().collect();
+        places.sort_unstable();
+        let mut order: Vec<usize> = (0..git.len()).collect();
+        let moved = order.remove(from);
+        let to = match before {
+            Some(before) => order
+                .iter()
+                .position(|&index| git.get(index).and_then(|rule| string_in(rule, "url")) == Some(before))
+                .ok_or_else(|| missing(before))?,
+            None => order.len(),
+        };
+        order.insert(to, moved);
+        let mut next = places.into_iter();
+        let renumber: std::collections::HashMap<isize, isize> = order
+            .iter()
+            .flat_map(|&index| blocks[index].iter().copied())
+            .filter_map(|old| next.next().map(|new| (old, new)))
+            .collect();
+        let rule = git.get(from).cloned().ok_or_else(|| missing(url))?;
+        git.remove(from);
+        git.insert(to, rule);
+        for table in git.iter_mut() {
+            renumber_tables(table, &renumber);
+        }
+        Ok(())
+    }
+
     /// Sets (`Some`) or removes (`None`) the `confirm` of the git rule `url` of `profile`.
     pub fn set_rule_confirm(
         &mut self,
@@ -1603,7 +1784,9 @@ impl ConfigDocument {
         if !users.is_empty() {
             let fixes = users
                 .iter()
-                .map(|profile| format!("credential-bridge-ctl profile set {} gpg=none", shell_word(profile)))
+                .map(|profile| {
+                    format!("credential-bridge-ctl profile gpg remove {} --all", shell_word(profile))
+                })
                 .collect();
             let users = users.iter().map(|profile| format!("profile.{profile}.gpg")).collect();
             return Err(EditError::InUse { item: "[gpg]".to_owned(), users, fixes });
@@ -1624,6 +1807,40 @@ pub(crate) fn permissions_table(permissions: &Permissions) -> InlineTable {
         table.insert(permission, access.as_str().into());
     }
     table
+}
+
+/// The places of `table` and every table nested in it, in document order.
+fn table_places(table: &Table) -> Vec<isize> {
+    fn collect(table: &Table, places: &mut Vec<isize>) {
+        places.extend(table.position());
+        for (_, item) in table.iter() {
+            match item {
+                Item::Table(nested) => collect(nested, places),
+                Item::ArrayOfTables(array) => array.iter().for_each(|nested| collect(nested, places)),
+                _ => {}
+            }
+        }
+    }
+    let mut places = Vec::new();
+    collect(table, &mut places);
+    places.sort_unstable();
+    places
+}
+
+/// Moves `table` and every table nested in it to the places `renumber` gives.
+fn renumber_tables(table: &mut Table, renumber: &std::collections::HashMap<isize, isize>) {
+    if let Some(place) = table.position().and_then(|old| renumber.get(&old)) {
+        table.set_position(Some(*place));
+    }
+    for (_, item) in table.iter_mut() {
+        match item {
+            Item::Table(nested) => renumber_tables(nested, renumber),
+            Item::ArrayOfTables(array) => {
+                array.iter_mut().for_each(|nested| renumber_tables(nested, renumber))
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

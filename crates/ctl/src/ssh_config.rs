@@ -98,6 +98,54 @@ impl EffectiveSshConfig {
     pub fn identity_agent_is(&self, agent_socket: &Path, home: &Path) -> bool {
         self.identity_agent.as_deref().is_some_and(|value| same_socket(value, agent_socket, home))
     }
+
+    /// What `ForwardAgent` hands the host, compared with the proxy's `forward_socket`.
+    pub fn forwarding(&self, forward_socket: &Path, home: &Path) -> Forwarding {
+        match self.forward_agent.as_deref() {
+            _ if self.forwards_to(forward_socket, home) => Forwarding::Proxy,
+            None | Some("no") => Forwarding::Off,
+            // ssh forwards the agent it uses itself: IdentityAgent, else SSH_AUTH_SOCK.
+            Some("yes") => Forwarding::Login,
+            Some(other) => Forwarding::Other(other.to_owned()),
+        }
+    }
+
+    /// Why `IdentityAgent` is not the proxy's `agent_socket`, if it is not.
+    pub fn identity_problem(&self, agent_socket: &Path, home: &Path) -> Option<String> {
+        if self.identity_agent_is(agent_socket, home) {
+            return None;
+        }
+        let value = self.identity_agent.as_deref().unwrap_or("not set");
+        Some(format!("{value}: your own logins bypass the proxy"))
+    }
+}
+
+/// What `ForwardAgent` hands a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Forwarding {
+    /// The proxy's forward socket: the server gets what its profile allows.
+    Proxy,
+    /// Nothing (`no` or unset).
+    Off,
+    /// `yes`: the agent of the own logins, every key, past the profile.
+    Login,
+    /// Another socket.
+    Other(String),
+}
+
+impl Forwarding {
+    /// Why this is wrong for a server of the bridge; `None` for [`Forwarding::Proxy`].
+    pub fn problem(&self) -> Option<String> {
+        match self {
+            Forwarding::Proxy => None,
+            Forwarding::Off => Some("no: the server gets no keys, tokens or gpg".to_owned()),
+            Forwarding::Login => Some(
+                "yes: forwards the agent of your own logins (every key), past the server's profile"
+                    .to_owned(),
+            ),
+            Forwarding::Other(socket) => Some(format!("{socket}: another agent, past the server's profile")),
+        }
+    }
 }
 
 /// Removes one pair of surrounding double quotes.
@@ -184,6 +232,31 @@ mod tests {
         assert_eq!(config_path(Path::new("/run/user/1000/a.sock"), Path::new(HOME)), "/run/user/1000/a.sock");
         assert_eq!(config_path(Path::new("/home/me/My Sockets/a"), Path::new(HOME)), "\"~/My Sockets/a\"");
         assert_eq!(config_path(Path::new("/home/meme/a"), Path::new(HOME)), "/home/meme/a");
+    }
+
+    #[test]
+    fn forwarding_and_identity_are_judged() {
+        let home = Path::new("/home/me");
+        let (agent, forward) = (
+            home.join(".local/state/credential-bridge/agent.sock"),
+            home.join(".local/state/credential-bridge/agent-forward.sock"),
+        );
+        let judge = |text: &str| EffectiveSshConfig::parse(text).forwarding(&forward, home);
+        assert_eq!(
+            judge("forwardagent ~/.local/state/credential-bridge/agent-forward.sock\n"),
+            Forwarding::Proxy
+        );
+        assert_eq!(judge("forwardagent no\n"), Forwarding::Off);
+        assert_eq!(judge(""), Forwarding::Off);
+        assert_eq!(judge("forwardagent yes\n"), Forwarding::Login);
+        assert_eq!(judge("forwardagent /tmp/other.sock\n"), Forwarding::Other("/tmp/other.sock".into()));
+        assert_eq!(Forwarding::Proxy.problem(), None);
+        assert!(
+            Forwarding::Login.problem().unwrap().starts_with("yes: forwards the agent of your own logins")
+        );
+        let identity = |text: &str| EffectiveSshConfig::parse(text).identity_problem(&agent, home);
+        assert_eq!(identity("identityagent ~/.local/state/credential-bridge/agent.sock\n"), None);
+        assert_eq!(identity("").unwrap(), "not set: your own logins bypass the proxy");
     }
 
     #[test]

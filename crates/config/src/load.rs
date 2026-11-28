@@ -691,7 +691,8 @@ impl Converter<'_> {
                 if table.allow.is_none() {
                     self.problem(
                         format!("{loc}.gpg.allow"),
-                        "gpg needs allow: [\"sign\"], [\"decrypt\"] or both",
+                        "gpg needs allow: [\"sign\"], [\"decrypt\"] or both (credential-bridge-ctl profile gpg add \
+                         PROFILE sign|decrypt sets it)",
                     );
                 }
                 (table.allow.unwrap_or_default(), table.keys, table.confirm, format!("{loc}.gpg.allow"))
@@ -725,7 +726,7 @@ impl Converter<'_> {
                         format!("{loc}.gpg.keys"),
                         format!(
                             "{text:?} is not a keygrip: 40 hex digits, as gpg -K --with-keygrip shows \
-                             (credential-bridge-ctl profile set … gpg.keys= also takes fingerprints, \
+                             (credential-bridge-ctl profile gpg key add also takes fingerprints, \
                              key IDs and e-mail addresses)"
                         ),
                     ),

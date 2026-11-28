@@ -31,6 +31,10 @@ pub enum Command {
     /// Show what each server may use: ssh keys, git tokens, gpg, hops and signing, each
     /// with its approval rule (keys as the running daemon sees them).
     Access(AccessArgs),
+    /// Give a server ssh keys, git tokens or gpg (writes the server's profile).
+    Grant(GrantArgs),
+    /// Take ssh keys, git tokens or gpg from a server (writes the server's profile).
+    Revoke(RevokeArgs),
     /// Show, check or edit the whole configuration file.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -88,7 +92,8 @@ pub enum ServerCommand {
     Add(ServerAddArgs),
     /// List servers with profile and host keys.
     List,
-    /// Show one server and what its profile allows.
+    /// Show how a server is registered: its host keys, its ssh config (ForwardAgent,
+    /// IdentityAgent) and whether ctl manages its git config.
     Show(ServerNameArg),
     /// Change the profile of a server.
     Set(ServerSetArgs),
@@ -199,6 +204,101 @@ pub struct CheckArgs {
     /// Check every configured server as well.
     #[arg(long)]
     pub all: bool,
+}
+
+/// Arguments of `grant`.
+#[derive(Debug, Clone, Args)]
+pub struct GrantArgs {
+    /// The `[server.*]` name.
+    pub server: String,
+    #[command(subcommand)]
+    pub what: GrantCommand,
+    #[command(flatten)]
+    pub scope: ProfileScopeArgs,
+}
+
+/// Arguments of `revoke`.
+#[derive(Debug, Clone, Args)]
+pub struct RevokeArgs {
+    /// The `[server.*]` name.
+    pub server: String,
+    #[command(subcommand)]
+    pub what: RevokeCommand,
+    #[command(flatten)]
+    pub scope: ProfileScopeArgs,
+}
+
+/// What `grant` and `revoke` do when other servers share the profile.
+#[derive(Debug, Clone, Default, Args)]
+pub struct ProfileScopeArgs {
+    /// Change the shared profile, for every server that uses it.
+    #[arg(long, global = true, conflicts_with = "own")]
+    pub shared: bool,
+    /// Give the server a profile of its own first (a copy named PROFILE-SERVER) if other
+    /// servers share its profile.
+    #[arg(long, global = true)]
+    pub own: bool,
+    /// Show the change as a unified diff and write nothing.
+    #[arg(long, global = true)]
+    pub dry_run: bool,
+}
+
+/// `grant SERVER …`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum GrantCommand {
+    /// ssh keys: upstream names, SHA256:…, .pub files or key comments.
+    Ssh {
+        /// The keys.
+        #[arg(value_name = "KEY", required = true)]
+        keys: Vec<String>,
+        /// The approval dialog: always, never or a duration such as 8h.
+        #[arg(long, value_name = "WHEN")]
+        confirm: Option<String>,
+    },
+    /// git tokens for a URL pattern from a source.
+    Git {
+        /// The URL pattern, e.g. `https://github.com/my-org/*`.
+        url: String,
+        /// The `[source.*]` that makes the tokens.
+        #[arg(long)]
+        source: String,
+        #[command(flatten)]
+        confirm: ConfirmArgs,
+    },
+    /// gpg operations, optionally only with some keys.
+    Gpg {
+        /// sign, decrypt or both (added to what is allowed).
+        #[arg(value_name = "OPERATION", value_enum, required = true, value_delimiter = ',')]
+        operations: Vec<GpgOperationArg>,
+        /// Only these keys: keygrip, fingerprint, key ID or e-mail address.
+        #[arg(long = "key", value_name = "KEY")]
+        keys: Vec<String>,
+        /// The approval dialog for these operations.
+        #[arg(long, value_name = "WHEN")]
+        confirm: Option<String>,
+    },
+}
+
+/// `revoke SERVER …`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum RevokeCommand {
+    /// ssh keys (entries of `ssh.keys`).
+    Ssh {
+        /// The keys.
+        #[arg(value_name = "KEY", required = true)]
+        keys: Vec<String>,
+    },
+    /// The git rule with this URL pattern.
+    Git {
+        /// The URL pattern, as written.
+        url: String,
+    },
+    /// gpg operations; without any, gpg altogether.
+    Gpg {
+        /// sign, decrypt or both; default: both.
+        #[arg(value_name = "OPERATION", value_enum, value_delimiter = ',')]
+        operations: Vec<GpgOperationArg>,
+    },
 }
 
 /// Arguments of `access`.
@@ -431,7 +531,9 @@ pub enum DaemonCommand {
     Reload,
     #[command(flatten)]
     Service(ServiceCommand),
-    /// Exit 0 within milliseconds if the daemon accepts connections (for `Match exec`).
+    /// Exit 0 within milliseconds if the daemon accepts connections (for `Match exec`
+    /// in the ssh config snippet; not listed in the help).
+    #[command(hide = true)]
     Alive,
 }
 
@@ -534,7 +636,8 @@ pub enum SourceCommand {
     /// Resolve a source's secret reference (or check its gh login) through the daemon;
     /// says whether it works, never shows the secret.
     Test(NameArg),
-    /// Change a source: for a gh source, which gh account it uses.
+    /// Change a source: its gh account, approval dialog, token cache, host, secret
+    /// references or the most a rule may ask of a GitHub App.
     Set(SourceSetArgs),
     /// Remove a source; refused while a git rule uses it.
     Remove(NameWriteArgs),
@@ -543,7 +646,7 @@ pub enum SourceCommand {
 /// Arguments of `source set`.
 #[derive(Debug, Clone, Args)]
 #[command(group(clap::ArgGroup::new("change").multiple(true).required(true)
-    .args(["user", "no_user", "confirm", "no_confirm"])))]
+    .args(["user", "no_user", "confirm", "no_confirm", "cache", "no_cache", "host", "token", "private_key", "max_permissions"])))]
 pub struct SourceSetArgs {
     /// The `[source.*]` name.
     pub name: String,
@@ -558,6 +661,29 @@ pub struct SourceSetArgs {
     /// No approval dialog for this source any more (removes `confirm`).
     #[arg(long, conflicts_with = "confirm")]
     pub no_confirm: bool,
+    /// Keep tokens in the bridge until erase, a lock or a reload (the default).
+    #[arg(long, conflicts_with = "no_cache")]
+    pub cache: bool,
+    /// Keep no token: every request reads the vault again or mints a new App token.
+    #[arg(long)]
+    pub no_cache: bool,
+    /// The host (GitHub Enterprise, GitLab, Forgejo).
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Where the token is stored (PAT, GitLab, Forgejo), e.g. `op://CI/github/credential`.
+    #[arg(long, value_name = "REFERENCE")]
+    pub token: Option<String>,
+    /// Where the GitHub App's private key is stored.
+    #[arg(long, value_name = "REFERENCE")]
+    pub private_key: Option<String>,
+    /// GitHub App: the most a rule may ask for, as `name=access` (replaces them).
+    #[arg(
+        long = "max-permission",
+        alias = "max-permissions",
+        value_name = "NAME=ACCESS",
+        value_delimiter = ','
+    )]
+    pub max_permissions: Vec<String>,
     #[command(flatten)]
     pub write: WriteArgs,
 }
@@ -737,67 +863,299 @@ pub struct HelperSourceArgs {
 /// `profile …`.
 #[derive(Debug, Subcommand)]
 pub enum ProfileCommand {
-    /// Add a profile, optionally with settings (see `profile set`).
+    /// Add an empty profile (a server with it gets nothing), or a copy of another
+    /// with --from; then give it keys, rules and gpg with the commands below.
     Add(ProfileAddArgs),
     /// List the profiles with their keys, rules and servers.
     List,
     /// Show what a profile allows (`unregistered`: the effective built-in profile).
     Show(NameArg),
-    /// Change profile settings.
-    #[command(long_about = PROFILE_SET_HELP)]
-    Set(ProfileSetArgs),
     /// Remove a profile with its rules; refused while a server uses it.
     Remove(NameWriteArgs),
     /// Manage the git rules of a profile.
     #[command(subcommand)]
     Rule(RuleCommand),
+    /// The ssh keys of a profile: which keys a server sees, and which ask first.
+    #[command(subcommand)]
+    Key(ProfileKeyCommand),
+    /// gpg for a profile: operations, keys, approval dialogs.
+    #[command(subcommand)]
+    Gpg(ProfileGpgCommand),
+    /// What hosts behind the server may use, and whether approvals cover them.
+    Hops(ProfileHopsArgs),
+    /// Whether ctl sets up ssh signing of git commits on the profile's servers.
+    Signing(ProfileSigningArgs),
 }
 
-/// The long help of `profile set`.
-const PROFILE_SET_HELP: &str = "Change profile settings, given as KEY=VALUE:
+/// `profile key …`.
+#[derive(Debug, Subcommand)]
+pub enum ProfileKeyCommand {
+    /// List the entries of `ssh.keys` with their approval, and the keys the daemon
+    /// shows the profile's servers now.
+    List(ProfileArg),
+    /// Add entries to `ssh.keys`: an upstream name (all its keys), SHA256:…, a public
+    /// key line, a .pub file or the comment of a key in your agents.
+    Add(KeyAddArgs),
+    /// Remove entries from `ssh.keys`.
+    Remove(KeyRemoveArgs),
+    /// The approval dialog: for every entry without one of its own (`ssh.confirm`), or
+    /// with --key for single entries.
+    Confirm(KeyConfirmArgs),
+}
 
-  ssh.keys=all|none|ENTRY[,ENTRY...] keys the server sees; an ENTRY is an upstream
-                                     name (all its keys) or one key: SHA256:…, a
-                                     public key line, a .pub file or the comment of
-                                     a key in your agents (written as SHA256:…)
-  ssh.confirm=always|never|DURATION  approval dialog for signatures, e.g. 8h
-  hops.ssh=true|false                keys for hosts behind the server
-  hops.git=true|false                git tokens for hosts behind the server
-  hops.gpg=true|false                gpg for hosts behind the server
-  signing=ssh                        ctl sets up ssh signing of git commits
-  gpg=sign|decrypt|sign,decrypt|none what gpg may do (needs [gpg])
-  gpg.keys=KEY[,KEY...]              only these gpg keys; a KEY is a keygrip, a
-                                     fingerprint, key ID or e-mail address (written
-                                     as the keygrips of the (sub)keys for gpg=);
-                                     --unset gpg.keys allows every key again
+/// A profile name.
+#[derive(Debug, Clone, Args)]
+pub struct ProfileArg {
+    /// The `[profile.*]` name, or `unregistered`.
+    pub profile: String,
+}
 
-The profile `unregistered` (hosts without a [server.*] entry) is built in; only
-ssh.keys, ssh.confirm and hops.ssh can be loosened there, with the warnings of
-`credential-bridge-ctl check`.";
+/// Arguments of `profile key add`.
+#[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["keys", "all"])))]
+pub struct KeyAddArgs {
+    /// The `[profile.*]` name, or `unregistered`.
+    pub profile: String,
+    /// The entries to add.
+    #[arg(value_name = "KEY")]
+    pub keys: Vec<String>,
+    /// Every key of every agent (`ssh.keys = "all"`).
+    #[arg(long, conflicts_with = "keys")]
+    pub all: bool,
+    /// The approval dialog of the new entries: always, never or a duration such as 8h.
+    #[arg(long, value_name = "WHEN", conflicts_with = "all")]
+    pub confirm: Option<String>,
+    /// Instead of the entries there are now: the list becomes exactly these keys, in
+    /// one change.
+    #[arg(long, conflicts_with = "all")]
+    pub replace: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// Arguments of `profile key remove`.
+#[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["keys", "all"])))]
+pub struct KeyRemoveArgs {
+    /// The `[profile.*]` name, or `unregistered`.
+    pub profile: String,
+    /// The entries to remove.
+    #[arg(value_name = "KEY")]
+    pub keys: Vec<String>,
+    /// Every entry: the servers see no keys.
+    #[arg(long, conflicts_with = "keys")]
+    pub all: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// Arguments of `profile key confirm`.
+#[derive(Debug, Clone, Args)]
+pub struct KeyConfirmArgs {
+    /// The `[profile.*]` name, or `unregistered`.
+    pub profile: String,
+    /// always, never or a duration such as 8h.
+    #[arg(value_name = "WHEN", required_unless_present = "reset", conflicts_with = "reset")]
+    pub when: Option<String>,
+    /// Only for these entries of `ssh.keys` (any form `profile key add` takes);
+    /// repeatable.
+    #[arg(long = "key", value_name = "KEY")]
+    pub keys: Vec<String>,
+    /// Back to the default: with --key the entries take the profile's dialog again,
+    /// without it the profile takes the built-in one (never; always for `unregistered`).
+    #[arg(long)]
+    pub reset: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// `profile gpg …`.
+#[derive(Debug, Subcommand)]
+pub enum ProfileGpgCommand {
+    /// Allow gpg operations (creates `[gpg]` if missing).
+    Add(GpgAddArgs),
+    /// Take gpg operations away; --all takes gpg away altogether.
+    Remove(GpgRemoveArgs),
+    /// The gpg keys a server may use; without a list, every key.
+    #[command(subcommand)]
+    Key(GpgKeyCommand),
+    /// The approval dialog for signing and decrypting.
+    Confirm(GpgConfirmArgs),
+    /// Show the operations, keys and approval dialogs.
+    List(ProfileArg),
+}
+
+/// A gpg operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum GpgOperationArg {
+    /// Sign (PKSIGN).
+    Sign,
+    /// Decrypt (PKDECRYPT).
+    Decrypt,
+}
+
+/// Arguments of `profile gpg add`.
+#[derive(Debug, Clone, Args)]
+pub struct GpgAddArgs {
+    /// The `[profile.*]` name.
+    pub profile: String,
+    /// sign, decrypt or both.
+    #[arg(value_name = "OPERATION", value_enum, required = true, value_delimiter = ',')]
+    pub operations: Vec<GpgOperationArg>,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// Arguments of `profile gpg remove`.
+#[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["operations", "all"])))]
+pub struct GpgRemoveArgs {
+    /// The `[profile.*]` name.
+    pub profile: String,
+    /// sign, decrypt or both.
+    #[arg(value_name = "OPERATION", value_enum, value_delimiter = ',')]
+    pub operations: Vec<GpgOperationArg>,
+    /// No gpg at all, with its keys and approval dialogs.
+    #[arg(long, conflicts_with = "operations")]
+    pub all: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// `profile gpg key …`.
+#[derive(Debug, Subcommand)]
+pub enum GpgKeyCommand {
+    /// Allow only these keys (and those added before): a keygrip, a fingerprint, a key
+    /// ID or an e-mail address, written as the keygrips of the (sub)keys for the
+    /// allowed operations; --all allows every key.
+    Add(GpgKeyAddArgs),
+    /// Remove keys from the list.
+    Remove(GpgKeyRemoveArgs),
+}
+
+/// Arguments of `profile gpg key add`.
+#[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("what").required(true).args(["keys", "all"])))]
+pub struct GpgKeyAddArgs {
+    /// The `[profile.*]` name.
+    pub profile: String,
+    /// The keys.
+    #[arg(value_name = "KEY")]
+    pub keys: Vec<String>,
+    /// Every key: removes the key list.
+    #[arg(long, conflicts_with = "keys")]
+    pub all: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// Arguments of `profile gpg key remove`.
+#[derive(Debug, Clone, Args)]
+pub struct GpgKeyRemoveArgs {
+    /// The `[profile.*]` name.
+    pub profile: String,
+    /// The keys.
+    #[arg(value_name = "KEY", required = true)]
+    pub keys: Vec<String>,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// Arguments of `profile gpg confirm`.
+#[derive(Debug, Clone, Args)]
+pub struct GpgConfirmArgs {
+    /// The `[profile.*]` name.
+    pub profile: String,
+    /// For both operations: always, never or a duration such as 8h.
+    #[arg(
+        value_name = "WHEN",
+        required_unless_present_any = ["sign", "decrypt", "reset"],
+        conflicts_with_all = ["sign", "decrypt", "reset"]
+    )]
+    pub when: Option<String>,
+    /// For signing only.
+    #[arg(long, value_name = "WHEN")]
+    pub sign: Option<String>,
+    /// For decrypting only.
+    #[arg(long, value_name = "WHEN")]
+    pub decrypt: Option<String>,
+    /// Back to the default: no dialog for gpg.
+    #[arg(long, conflicts_with_all = ["sign", "decrypt"])]
+    pub reset: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// Arguments of `profile hops`.
+#[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("change").required(true).multiple(true)
+    .args(["ssh", "no_ssh", "git", "no_git", "gpg", "no_gpg", "confirm"])))]
+pub struct ProfileHopsArgs {
+    /// The `[profile.*]` name, or `unregistered`.
+    pub profile: String,
+    /// Hosts behind the server see and use the keys.
+    #[arg(long, conflicts_with = "no_ssh")]
+    pub ssh: bool,
+    /// They do not.
+    #[arg(long)]
+    pub no_ssh: bool,
+    /// Hosts behind the server get git tokens.
+    #[arg(long, conflicts_with = "no_git")]
+    pub git: bool,
+    /// They do not.
+    #[arg(long)]
+    pub no_git: bool,
+    /// Hosts behind the server may use gpg.
+    #[arg(long, conflicts_with = "no_gpg")]
+    pub gpg: bool,
+    /// They may not.
+    #[arg(long)]
+    pub no_gpg: bool,
+    /// Whether an approval for the server also covers the hosts behind it.
+    #[arg(long, value_enum)]
+    pub confirm: Option<HopConfirmArg>,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// `profile hops --confirm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HopConfirmArg {
+    /// Hosts behind the server are asked for apart (default).
+    Separate,
+    /// One approval covers the server and the hosts behind it.
+    Shared,
+}
+
+/// Arguments of `profile signing`.
+#[derive(Debug, Clone, Args)]
+pub struct ProfileSigningArgs {
+    /// The `[profile.*]` name.
+    pub profile: String,
+    /// ssh: set up ssh signing of git commits on the servers; off: leave it.
+    #[arg(value_enum)]
+    pub mode: SigningArg,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// `profile signing` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SigningArg {
+    /// git commits are signed with ssh through the agent.
+    Ssh,
+    /// ctl does not set up signing.
+    Off,
+}
 
 /// Arguments of `profile add`.
 #[derive(Debug, Clone, Args)]
 pub struct ProfileAddArgs {
     /// The `[profile.*]` name.
     pub name: String,
-    /// Settings as KEY=VALUE, e.g. `ssh.keys=all signing=ssh` (see `profile set`).
-    #[arg(value_name = "KEY=VALUE")]
-    pub settings: Vec<String>,
-    #[command(flatten)]
-    pub write: WriteArgs,
-}
-
-/// Arguments of `profile set`.
-#[derive(Debug, Clone, Args)]
-pub struct ProfileSetArgs {
-    /// The `[profile.*]` name, or `unregistered`.
-    pub name: String,
-    /// Settings as KEY=VALUE, e.g. `ssh.keys=fido,yubikey ssh.confirm=8h`.
-    #[arg(value_name = "KEY=VALUE")]
-    pub settings: Vec<String>,
-    /// Remove a setting, so its default applies; repeatable.
-    #[arg(long, value_name = "KEY")]
-    pub unset: Vec<String>,
+    /// Copy this profile, its git rules included.
+    #[arg(long, value_name = "PROFILE")]
+    pub from: Option<String>,
     #[command(flatten)]
     pub write: WriteArgs,
 }
@@ -810,25 +1168,57 @@ pub enum RuleCommand {
     Add(RuleAddArgs),
     /// List the rules of a profile in order.
     List(NameArg),
-    /// Change the approval dialog of the rule with this URL pattern.
+    /// Change the source, permissions, token scope or approval dialog of the rule with
+    /// this URL pattern.
     Set(RuleSetArgs),
+    /// Move the rule with this URL pattern; rules are tried in order.
+    Move(RuleMoveArgs),
     /// Remove the rule with this URL pattern.
     Remove(RuleRemoveArgs),
 }
 
 /// Arguments of `profile rule set`.
 #[derive(Debug, Clone, Args)]
-#[command(group(clap::ArgGroup::new("change").required(true).args(["confirm", "no_confirm"])))]
+#[command(group(clap::ArgGroup::new("change").required(true).multiple(true)
+    .args(["confirm", "no_confirm", "source", "permissions", "per"])))]
 pub struct RuleSetArgs {
     /// The `[profile.*]` name.
     pub profile: String,
     /// The URL pattern of the rule, as written.
     pub url: String,
+    /// The `[source.*]` that makes the tokens.
+    #[arg(long)]
+    pub source: Option<String>,
+    /// For GitHub App sources: the rights of the token as `name=access` (replaces them);
+    /// repeatable or separated by commas.
+    #[arg(long = "permission", alias = "permissions", value_name = "NAME=ACCESS", value_delimiter = ',')]
+    pub permissions: Vec<String>,
+    /// For GitHub App sources: one token per repository or per owner.
+    #[arg(long, value_enum)]
+    pub per: Option<PerArg>,
     #[command(flatten)]
     pub confirm: ConfirmArgs,
     /// Take the source's `confirm` again (removes the rule's).
     #[arg(long, conflicts_with = "confirm")]
     pub no_confirm: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
+}
+
+/// Arguments of `profile rule move`.
+#[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("place").required(true).args(["before", "last"])))]
+pub struct RuleMoveArgs {
+    /// The `[profile.*]` name.
+    pub profile: String,
+    /// The URL pattern of the rule, as written.
+    pub url: String,
+    /// Before the rule with this URL pattern.
+    #[arg(long, value_name = "URL")]
+    pub before: Option<String>,
+    /// After every other rule.
+    #[arg(long)]
+    pub last: bool,
     #[command(flatten)]
     pub write: WriteArgs,
 }
@@ -1038,11 +1428,11 @@ mod tests {
             &["source", "list"],
             &["source", "show", "github"],
             &["source", "remove", "github", "--dry-run"],
-            &["profile", "add", "dev", "ssh.keys=all", "signing=ssh"],
+            &["profile", "add", "dev"],
+            &["profile", "add", "dev-b", "--from", "dev"],
             &["profile", "list"],
             &["profile", "show", "unregistered"],
-            &["profile", "set", "dev", "ssh.confirm=8h", "--unset", "signing"],
-            &["profile", "set", "unregistered", "ssh.keys=fido"],
+            &["profile", "key", "add", "unregistered", "fido"],
             &["profile", "remove", "dev"],
             &["profile", "rule", "add", "dev", "https://github.com/my-org/*", "--source", "github"],
             &[
@@ -1239,6 +1629,90 @@ mod tests {
         assert_eq!((set.user, set.confirm.confirm.as_deref()), (None, Some("always")));
         assert!(parse(&["source", "set", "gh"]).is_err(), "something to change");
         assert!(parse(&["source", "add", "helper", "h", "--helper", "manager", "--confirm", "1h"]).is_ok());
+    }
+
+    #[test]
+    fn profile_parts_and_grant() {
+        assert!(parse(&["profile", "key", "add", "dev", "fido", "SHA256:x", "--confirm", "8h"]).is_ok());
+        assert!(parse(&["profile", "key", "add", "dev", "--all"]).is_ok());
+        assert!(parse(&["profile", "key", "add", "dev"]).is_err(), "a key or --all");
+        assert!(parse(&["profile", "key", "add", "dev", "--all", "--confirm", "8h"]).is_err());
+        assert!(parse(&["profile", "key", "add", "dev", "fido", "--replace"]).is_ok());
+        assert!(parse(&["profile", "key", "add", "dev", "--all", "--replace"]).is_err());
+        for path in [["profile", "key", "confirm"], ["profile", "gpg", "confirm"]] {
+            let mut command = Cli::command();
+            let mut sub = &mut command;
+            for name in path {
+                sub = sub.find_subcommand_mut(name).unwrap();
+            }
+            let usage = sub.render_usage().to_string();
+            assert!(usage.contains("<PROFILE> [WHEN]"), "PROFILE first: {usage}");
+        }
+        assert!(parse(&["profile", "key", "set", "dev", "fido"]).is_err(), "no key set any more");
+        assert!(
+            parse(&["profile", "key", "confirm", "dev", "always", "--key", "fido", "--key", "op"]).is_ok()
+        );
+        assert!(parse(&["profile", "key", "confirm", "dev", "--reset", "--key", "fido"]).is_ok());
+        assert!(parse(&["profile", "key", "confirm", "dev", "8h", "--reset"]).is_err());
+        assert!(parse(&["profile", "key", "confirm", "dev"]).is_err(), "WHEN or --reset");
+        assert!(parse(&["profile", "set", "dev", "ssh.keys=all"]).is_err(), "no profile set any more");
+        assert!(parse(&["profile", "key", "remove", "dev", "--all"]).is_ok());
+        assert!(parse(&["profile", "key", "confirm", "dev", "8h"]).is_ok());
+        assert!(parse(&["profile", "key", "list", "dev"]).is_ok());
+        assert!(parse(&["profile", "gpg", "add", "dev", "sign,decrypt"]).is_ok());
+        assert!(parse(&["profile", "gpg", "add", "dev", "sign", "decrypt"]).is_ok());
+        assert!(parse(&["profile", "gpg", "add", "dev", "encrypt"]).is_err());
+        assert!(parse(&["profile", "gpg", "add", "dev"]).is_err(), "an operation");
+        assert!(parse(&["profile", "gpg", "remove", "dev", "decrypt"]).is_ok());
+        assert!(parse(&["profile", "gpg", "remove", "dev", "--all"]).is_ok());
+        assert!(parse(&["profile", "gpg", "remove", "dev", "sign", "--all"]).is_err());
+        assert!(parse(&["profile", "gpg", "allow", "dev", "sign"]).is_err(), "no allow any more");
+        assert!(parse(&["profile", "gpg", "list", "dev"]).is_ok());
+        assert!(parse(&["profile", "gpg", "key", "add", "dev", "me@example.com"]).is_ok());
+        assert!(parse(&["profile", "gpg", "key", "add", "dev", "--all"]).is_ok());
+        assert!(
+            parse(&["profile", "gpg", "key", "remove", "dev", "--all"]).is_err(),
+            "add --all allows every key"
+        );
+        assert!(parse(&["profile", "gpg", "confirm", "dev", "--reset"]).is_ok());
+        assert!(parse(&["profile", "gpg", "confirm", "dev", "8h"]).is_ok());
+        assert!(
+            parse(&["profile", "gpg", "confirm", "dev", "--sign", "never", "--decrypt", "always"]).is_ok()
+        );
+        assert!(parse(&["profile", "gpg", "confirm", "dev", "8h", "--sign", "1h"]).is_err());
+        assert!(parse(&["profile", "gpg", "confirm", "dev"]).is_err());
+        assert!(parse(&["profile", "hops", "dev", "--ssh", "--no-git", "--confirm", "shared"]).is_ok());
+        assert!(parse(&["profile", "hops", "dev", "--ssh", "--no-ssh"]).is_err());
+        assert!(parse(&["profile", "hops", "dev"]).is_err(), "something to change");
+        assert!(parse(&["profile", "signing", "dev", "off"]).is_ok());
+        assert!(parse(&["profile", "rule", "set", "dev", "u", "--source", "gh", "--per", "owner"]).is_ok());
+        assert!(parse(&["profile", "rule", "set", "dev", "u", "--before", "v"]).is_err(), "rule move");
+        assert!(parse(&["profile", "rule", "move", "dev", "u", "--before", "v"]).is_ok());
+        assert!(parse(&["profile", "rule", "move", "dev", "u", "--last"]).is_ok());
+        assert!(parse(&["profile", "rule", "move", "dev", "u"]).is_err(), "--before or --last");
+        assert!(parse(&["profile", "rule", "move", "dev", "u", "--before", "v", "--last"]).is_err());
+        assert!(
+            parse(&["source", "set", "ci", "--no-cache", "--token", "op://a/b/c", "--host", "ghe"]).is_ok()
+        );
+        assert!(parse(&["source", "set", "ci", "--cache", "--no-cache"]).is_err());
+
+        let Command::Grant(grant) =
+            parse(&["grant", "build", "git", "https://x/*", "--source", "gh", "--own"]).unwrap().command
+        else {
+            panic!("not grant")
+        };
+        assert!(grant.scope.own && matches!(grant.what, GrantCommand::Git { .. }));
+        assert!(parse(&["grant", "build", "ssh", "fido", "--shared", "--own"]).is_err());
+        assert!(
+            parse(&["grant", "build", "gpg", "sign", "--key", "me@example.com", "--confirm", "8h"]).is_ok()
+        );
+        assert!(parse(&["revoke", "build", "gpg"]).is_ok());
+        assert!(parse(&["revoke", "build", "gpg", "decrypt"]).is_ok());
+        // Hidden from the help, still there.
+        assert!(parse(&["daemon", "alive"]).is_ok());
+        let help = Cli::command().find_subcommand("daemon").unwrap().clone().render_help().to_string();
+        assert!(!help.contains("alive"), "{help}");
+        assert!(parse(&["revoke", "build", "ssh"]).is_err(), "a key");
     }
 
     #[test]

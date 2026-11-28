@@ -111,32 +111,21 @@ fn upstreams() {
     assert!(matches!(doc.remove_upstream("fido"), Err(EditError::NotFound { .. })));
 }
 
-/// The fix for a list with single keys keeps them as fingerprints, so a public key line
-/// whose comment holds a comma survives the comma-separated `ssh.keys=`.
+/// The fix removes only the upstream; single keys stay as they are.
 #[test]
-fn removal_hints_keep_single_keys_as_fingerprints() {
-    let fingerprint = |seed: u8| KeyEntry::parse(&test_key(seed)).unwrap().to_string();
+fn removal_hints_remove_only_the_upstream() {
     let text = HAND.replace(
         "ssh  = { keys = [\"yubikey\"] }",
-        &format!("ssh  = {{ keys = [\"yubikey\", \"{} me, laptop\", \"{}\"] }}", test_key(1), fingerprint(2)),
+        &format!("ssh  = {{ keys = [\"yubikey\", \"{} me, laptop\"] }}", test_key(1)),
     );
     let (_dir, mut doc) = open(&text);
-    let value = format!("{},{}", fingerprint(1), fingerprint(2));
     match doc.remove_upstream("yubikey") {
         Err(EditError::InUse { users, fixes, .. }) => {
             assert_eq!(users, ["profile.build.ssh.keys"]);
-            assert_eq!(
-                fixes,
-                [format!("credential-bridge-ctl profile set build ssh.keys={}", shell_word(&value))]
-            );
+            assert_eq!(fixes, ["credential-bridge-ctl profile key remove build yubikey"]);
         }
         other => panic!("{other:?}"),
     }
-    // What the hint sets is what remains.
-    assert_eq!(
-        setting(&format!("ssh.keys={value}")).value.to_string(),
-        format!("[\"{}\", \"{}\"]", fingerprint(1), fingerprint(2))
-    );
     assert_eq!(doc.to_text(), text);
 }
 
@@ -162,11 +151,11 @@ fn entry_tables_survive_ssh_keys_and_upstream_removal() {
     match doc.remove_upstream("yubikey") {
         Err(EditError::InUse { users, fixes, .. }) => {
             assert_eq!(users, ["profile.build.ssh.keys"]);
-            assert_eq!(fixes, ["credential-bridge-ctl profile set build ssh.keys=fido"]);
+            assert_eq!(fixes, ["credential-bridge-ctl profile key remove build yubikey"]);
         }
         other => panic!("{other:?}"),
     }
-    // The other way round: the fix names the table entry, and ssh.keys= keeps its confirm.
+    // The other way round: the other entry keeps its table and confirm.
     let text = HAND.replace(
         "ssh  = { keys = [\"yubikey\"] }",
         "ssh  = { keys = [\"fido\", { upstream = \"yubikey\", confirm = \"always\" }] }",
@@ -175,7 +164,7 @@ fn entry_tables_survive_ssh_keys_and_upstream_removal() {
     doc.set_add_to(None).unwrap();
     match doc.remove_upstream("fido") {
         Err(EditError::InUse { fixes, .. }) => {
-            assert_eq!(fixes, ["credential-bridge-ctl profile set build ssh.keys=yubikey"]);
+            assert_eq!(fixes, ["credential-bridge-ctl profile key remove build fido"]);
         }
         other => panic!("{other:?}"),
     }
@@ -193,7 +182,7 @@ fn upstreams_in_use_are_not_removed() {
     match doc.remove_upstream("yubikey") {
         Err(EditError::InUse { users, fixes, .. }) => {
             assert_eq!(users, ["profile.build.ssh.keys"]);
-            assert_eq!(fixes, ["credential-bridge-ctl profile set build ssh.keys=none"]);
+            assert_eq!(fixes, ["credential-bridge-ctl profile key remove build yubikey"]);
         }
         other => panic!("{other:?}"),
     }
@@ -801,4 +790,143 @@ fn entry_confirm_refuses_duplicate_entries() {
 
 fn rule_with(url: &str, source: &str) -> NewRule {
     NewRule { url: url.into(), source: source.into(), ..rule() }
+}
+
+#[test]
+fn rules_sources_and_profiles_are_changed_in_place() {
+    let (dir, mut doc) = open(HAND);
+    // A second rule to move before the first.
+    doc.add_rule("build", &rule_with("https://github.com/other/*", "github"), None).unwrap();
+    doc.move_rule("build", "https://github.com/other/*", Some("https://github.com/my-org/*")).unwrap();
+    let config = valid(&dir, &doc);
+    let urls: Vec<&str> = config.profiles["build"].git.iter().map(|rule| rule.url.as_str()).collect();
+    assert_eq!(urls, ["https://github.com/other/*", "https://github.com/my-org/*"]);
+    // And back to the end.
+    doc.move_rule("build", "https://github.com/other/*", None).unwrap();
+    let config = valid(&dir, &doc);
+    let urls: Vec<&str> = config.profiles["build"].git.iter().map(|rule| rule.url.as_str()).collect();
+    assert_eq!(urls, ["https://github.com/my-org/*", "https://github.com/other/*"]);
+    doc.move_rule("build", "https://github.com/other/*", Some("https://github.com/my-org/*")).unwrap();
+    assert!(matches!(
+        doc.move_rule("build", "https://nope/*", Some("https://github.com/my-org/*")),
+        Err(EditError::NotFound { .. })
+    ));
+
+    doc.add_source("ci", &NewSource::GithubPat { host: None, token: token("op://CI/github/credential") })
+        .unwrap();
+    doc.set_rule_source("build", "https://github.com/my-org/*", "ci").unwrap();
+    doc.set_source_reference("ci", "token", &token("bw://ci/token")).unwrap();
+    doc.set_source_host("ci", "GHE.example.com").unwrap();
+    doc.set_rule_source("build", "https://github.com/my-org/*", "github").unwrap();
+    assert!(doc.to_text().contains("[source.ci]\ntype = \"github\"\nauth = \"pat\"\ntoken = \"bw://ci/token\"\nhost = \"ghe.example.com\"\n"), "{}", doc.to_text());
+    doc.set_source_host("ci", "github.com").unwrap();
+    assert!(
+        !doc.to_text().contains("host = \"github.com\""),
+        "the default is not written: {}",
+        doc.to_text()
+    );
+    assert!(matches!(
+        doc.set_source_reference("ci", "helper", &token("cmd:x")),
+        Err(EditError::Value { .. })
+    ));
+    valid(&dir, &doc);
+
+    let app = NewSource::GithubApp {
+        host: None,
+        api_url: None,
+        app_id: 1,
+        private_key: token("op://Dev/app/key"),
+        max_permissions: [("contents".to_owned(), Access::Write)].into(),
+    };
+    doc.add_source("app", &app).unwrap();
+    doc.set_source_max_permissions(
+        "app",
+        &[("contents".to_owned(), Access::Write), ("issues".to_owned(), Access::Read)].into(),
+    )
+    .unwrap();
+    doc.add_rule("dev", &rule_with("https://github.com/app/*", "app"), None).unwrap();
+    doc.set_rule_permissions(
+        "dev",
+        "https://github.com/app/*",
+        &[("issues".to_owned(), Access::Read)].into(),
+    )
+    .unwrap();
+    doc.set_rule_per("dev", "https://github.com/app/*", TokenScope::Owner).unwrap();
+    let config = valid(&dir, &doc);
+    let rule = &config.profiles["dev"].git[0];
+    assert_eq!((rule.per, rule.permissions.len()), (TokenScope::Owner, 1));
+
+    doc.copy_profile("dev", "dev-copy").unwrap();
+    assert!(matches!(doc.copy_profile("dev", "dev-copy"), Err(EditError::Exists { .. })));
+    assert!(matches!(doc.copy_profile("nope", "x"), Err(EditError::NotFound { .. })));
+    let config = valid(&dir, &doc);
+    assert_eq!(config.profiles["dev-copy"].git, config.profiles["dev"].git, "rules come along");
+}
+
+/// `add_rule` with `before` puts the rule there in the written file too.
+#[test]
+fn rules_added_before_another_are_written_there() {
+    let (dir, mut doc) = open(HAND);
+    doc.add_rule(
+        "build",
+        &rule_with("https://github.com/first/*", "github"),
+        Some("https://github.com/my-org/*"),
+    )
+    .unwrap();
+    let config = valid(&dir, &doc);
+    let urls: Vec<&str> = config.profiles["build"].git.iter().map(|rule| rule.url.as_str()).collect();
+    assert_eq!(urls, ["https://github.com/first/*", "https://github.com/my-org/*"], "{}", doc.to_text());
+}
+
+#[test]
+fn moved_rules_take_their_nested_tables_along() {
+    let text = HAND.replace(
+        "[[profile.build.git]]\nurl    = \"https://github.com/my-org/*\"\nsource = \"github\"\n",
+        "[[profile.build.git]]\nurl    = \"https://github.com/my-org/*\"\nsource = \"github\"\n\
+         [profile.build.git.permissions]\ncontents = \"read\"\n\n\
+         [[profile.build.git]]\nurl    = \"https://github.com/other/*\"\nsource = \"github\"\n\
+         [profile.build.git.permissions]\ncontents = \"write\"\nissues = \"write\"\n",
+    );
+    let (_dir, mut doc) = open(&text);
+    doc.move_rule("build", "https://github.com/other/*", Some("https://github.com/my-org/*")).unwrap();
+    let saved = doc.to_text();
+    // Permissions need an app source; only the order matters here.
+    let expected = "[[profile.build.git]]\nurl    = \"https://github.com/other/*\"\nsource = \"github\"\n\
+                    [profile.build.git.permissions]\ncontents = \"write\"\nissues = \"write\"\n\n\
+                    [[profile.build.git]]\nurl    = \"https://github.com/my-org/*\"\nsource = \"github\"\n\
+                    [profile.build.git.permissions]\ncontents = \"read\"\n";
+    assert!(saved.contains(expected), "{saved}");
+    let parsed: toml::Value = toml::from_str(&saved).unwrap();
+    let rules = parsed["profile"]["build"]["git"].as_array().unwrap();
+    assert_eq!(rules[0]["permissions"]["issues"].as_str(), Some("write"), "{saved}");
+    assert!(rules[1]["permissions"].get("issues").is_none(), "{saved}");
+    keeps_comments(&saved);
+}
+
+#[test]
+fn ssh_confirm_on_a_profile_without_ssh_writes_no_keys() {
+    let text = format!("{HAND}\n[profile.plain]\n");
+    let (dir, mut doc) = open(&text);
+    doc.set_profile("plain", &setting("ssh.confirm=8h")).unwrap();
+    assert!(
+        doc.to_text().ends_with("[profile.plain]\nssh = { keys = [], confirm = \"8h\" }\n"),
+        "{}",
+        doc.to_text()
+    );
+    // unregistered without a table of its own.
+    doc.set_profile("unregistered", &setting("ssh.confirm=8h")).unwrap();
+    assert!(
+        doc.to_text().ends_with("[profile.unregistered]\nssh = { keys = [], confirm = \"8h\" }\n"),
+        "{}",
+        doc.to_text()
+    );
+    valid(&dir, &doc);
+}
+
+#[test]
+fn unregistered_is_not_copied() {
+    let (_dir, mut doc) = open(HAND);
+    doc.set_profile("unregistered", &setting("ssh.keys=fido")).unwrap();
+    let error = doc.copy_profile("unregistered", "copy").unwrap_err().to_string();
+    assert!(error.contains("cannot be copied"), "{error}");
 }

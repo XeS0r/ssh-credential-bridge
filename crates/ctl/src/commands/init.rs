@@ -347,7 +347,8 @@ fn next_steps(proposal: &Proposal) -> String {
     };
     format!(
         "\n# Next: a profile says what a server may use; then add the server, e.g.\n\
-         #   credential-bridge-ctl profile add dev ssh.keys=all\n{source}\
+         #   credential-bridge-ctl profile add dev\n\
+         #   credential-bridge-ctl profile key add dev --all\n{source}\
          #   credential-bridge-ctl server add buildserver --profile dev\n\
          # Servers without a [server.*] entry get the built-in profile.unregistered:\n\
          # no keys, no tokens, no gpg.\n"
@@ -445,7 +446,8 @@ pub(crate) fn init_with(
     if !args.dry_run {
         report.show(
             "\nNext:\n  credential-bridge-ctl daemon install         # start the daemon\n  \
-             credential-bridge-ctl profile add dev ssh.keys=all\n  \
+             credential-bridge-ctl profile add dev\n  \
+             credential-bridge-ctl profile key add dev --all\n  \
              credential-bridge-ctl server add buildserver --profile dev\n",
         );
     }
