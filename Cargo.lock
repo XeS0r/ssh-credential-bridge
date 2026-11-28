@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64ct",
  "credential-bridge-proto",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-ctl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-forge"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "credential-bridge-proto",
  "jsonwebtoken",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-gpg"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "credential-bridge-proto",
  "thiserror",
@@ -432,7 +432,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-integration"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "credential-bridge-proto",
  "credential-bridge-remote",
@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "landlock",
  "libc",
@@ -454,7 +454,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "rsa 0.9.10",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-remote"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-testutil"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "credential-bridge-proto",
  "rustix",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridge-vault"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "credential-bridge-config",
  "credential-bridge-proto",
@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "credential-bridged"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",

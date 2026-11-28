@@ -1086,7 +1086,7 @@ $ credential-bridge-ctl profile rule add build 'https://github.com/my-org/*' --s
 $ credential-bridge-ctl server add buildserver --profile build
 ✓ host key             ssh-ed25519 SHA256:3f9K… (used by ssh)
 ✓ known_hosts          buildserver: ssh-ed25519, ssh-rsa (followed)
-✓ remote installed     credential-bridge-remote 0.2.0
+✓ remote installed     credential-bridge-remote 0.3.0
 ✓ config               [server.buildserver] in ~/.config/credential-bridge/config.toml
 ✓ daemon               reloaded the configuration
 ✓ git config           github.com, gitlab.example.com set up
