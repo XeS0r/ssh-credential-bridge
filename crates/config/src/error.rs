@@ -22,18 +22,14 @@ pub enum ConfigError {
         /// The parser's message.
         message: String,
     },
-    /// A configuration from credential-bridge 0.1 (no `version` key, `[[remote]]`
-    /// tables). There is no migration; the message points to the documentation.
+    /// `version` is missing or not [`crate::CONFIG_VERSION`]; `0` when it is missing.
     #[error(
-        "{path} is a credential-bridge 0.1 configuration; the agent proxy uses a new \
-         format (version = 2) and does not migrate it, see docs/architecture.md"
+        "{path}: {}; this credential-bridge reads version = {}. Rewrite the file as the changelog of the \
+         release that changed the version describes, or start over with `credential-bridge-ctl init --force` \
+         (it keeps the old file as a backup)",
+        if *version == 0 { "no version".to_owned() } else { format!("unsupported configuration version {version}") },
+        crate::CONFIG_VERSION
     )]
-    Legacy {
-        /// The file.
-        path: PathBuf,
-    },
-    /// `version` is present but not [`crate::CONFIG_VERSION`].
-    #[error("{path}: unsupported configuration version {version}")]
     Version {
         /// The file.
         path: PathBuf,

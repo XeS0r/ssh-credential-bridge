@@ -228,8 +228,8 @@ mod tests {
     use crate::cli::GpgOperationArg;
     use crate::commands::test_support::{context, write_config};
 
-    const TEXT: &str = "version = 2\n\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n\n\
-                        [[agent.upstream]]\nname = \"op\"\nsocket = \"/op.sock\"\n\n[gpg]\n\n\
+    const TEXT: &str = "version = 3\n\n[agent.fido]\nsocket = \"/fido.sock\"\n\n\
+                        [agent.op]\nsocket = \"/op.sock\"\n\n[gpg]\n\n\
                         [source.gh]\ntype = \"github\"\nauth = \"gh\"\n\n\
                         [profile.dev]\nssh = { keys = [\"fido\"] }\n\n\
                         [server.a]\nknown_host = \"a\"\nprofile = \"dev\"\n\n\

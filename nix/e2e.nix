@@ -239,11 +239,10 @@ pkgs.testers.runNixOSTest {
         expect("├─ ✓ private       forge", out)
         expect("start the daemon    credential-bridge-ctl service install", out)
         config = alice("cat ~/.config/credential-bridge/config.toml")
-        expect("version = 2", config)
+        expect("version = 3", config)
         expect('[source."forge@private"]\ntype = "github"\nauth = "gh"\nhost = "forge"\nuser = "private"', config)
         expect('[source."forge@work"]', config)
         expect("exists", alice_out("credential-bridge-ctl init --yes"))
-        expect("nothing new to add", alice("credential-bridge-ctl source detect --yes"))
         alice("credential-bridge-ctl agent add main '~/agents/main.sock' --add-to")
         alice("credential-bridge-ctl agent add sk '~/agents/sk.sock'")
         # A configured agent is not found again.

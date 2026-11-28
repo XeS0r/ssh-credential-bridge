@@ -275,13 +275,9 @@ mod tests {
         let mut report = Report::default();
         init_with(&ctx, &args(true, false, false), &env, None, &mut report).unwrap();
         let text = std::fs::read_to_string(&ctx.config_path).unwrap();
-        assert!(text.contains("version = 2\n\n[agent]\nadd_to = \"ssh-agent\"\n"), "{text}");
-        assert!(
-            text.contains(
-                "[[agent.upstream]]\nname = \"gpg-agent\"\nsocket = \"gpgconf:agent-ssh-socket\"\n"
-            ),
-            "{text}"
-        );
+        assert!(text.contains("version = 3\n\n[agent.ssh-agent]\n"), "{text}");
+        assert!(text.contains("[agent-proxy]\nadd_to = \"ssh-agent\"\n"), "{text}");
+        assert!(text.contains("[agent.gpg-agent]\nsocket = \"gpgconf:agent-ssh-socket\"\n"), "{text}");
         assert!(text.contains("\n[gpg]\n"), "{text}");
         assert!(
             text.contains(
@@ -347,19 +343,19 @@ mod tests {
             report.text
         );
         let text = std::fs::read_to_string(&ctx.config_path).unwrap();
-        assert!(text.contains("version = 2\n") && text.contains("source detect"), "{text}");
+        assert!(text.contains("version = 3\n") && text.contains("source detect"), "{text}");
         load_config(&ctx).unwrap();
     }
 
     #[test]
     fn existing_configuration_needs_force_and_is_backed_up() {
         let (_dir, ctx) = context();
-        write_config(&ctx, "# precious\nversion = 2\n");
+        write_config(&ctx, "# precious\nversion = 3\n");
         let env = full(&ctx.paths);
         let error =
             init_with(&ctx, &args(true, false, false), &env, None, &mut Report::default()).unwrap_err();
         assert!(error.to_string().contains("--force") && error.to_string().contains("detect"), "{error}");
-        assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "# precious\nversion = 2\n");
+        assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "# precious\nversion = 3\n");
 
         // A dry run with --force shows the replacement and makes no backup.
         let mut report = Report::default();
@@ -371,8 +367,8 @@ mod tests {
         init_with(&ctx, &args(true, true, false), &env, None, &mut Report::default()).unwrap();
         let first = backups(&ctx);
         assert_eq!(first.len(), 1);
-        assert_eq!(std::fs::read_to_string(&first[0]).unwrap(), "# precious\nversion = 2\n");
-        assert!(std::fs::read_to_string(&ctx.config_path).unwrap().contains("[agent]"));
+        assert_eq!(std::fs::read_to_string(&first[0]).unwrap(), "# precious\nversion = 3\n");
+        assert!(std::fs::read_to_string(&ctx.config_path).unwrap().contains("[agent."));
         let written = std::fs::read_to_string(&ctx.config_path).unwrap();
 
         // Again within the same second: a second backup with its own name; none is
@@ -380,7 +376,7 @@ mod tests {
         init_with(&ctx, &args(true, true, false), &Fake::default(), None, &mut Report::default()).unwrap();
         let both = backups(&ctx);
         assert_eq!(both.len(), 2, "{both:?}");
-        assert_eq!(std::fs::read_to_string(&first[0]).unwrap(), "# precious\nversion = 2\n");
+        assert_eq!(std::fs::read_to_string(&first[0]).unwrap(), "# precious\nversion = 3\n");
         let second = both.iter().find(|path| **path != first[0]).unwrap();
         assert_eq!(std::fs::read_to_string(second).unwrap(), written);
     }
@@ -390,7 +386,7 @@ mod tests {
     #[test]
     fn invalid_results_make_no_backup() {
         let (_dir, ctx) = context();
-        write_config(&ctx, "# precious\nversion = 2\n");
+        write_config(&ctx, "# precious\nversion = 3\n");
         // SSH_AUTH_SOCK is a socket whose path is too long for an upstream.
         let long = PathBuf::from(format!("/{}", "x".repeat(120)));
         let env = Fake {
@@ -402,7 +398,7 @@ mod tests {
             init_with(&ctx, &args(true, true, false), &env, None, &mut Report::default()).unwrap_err();
         assert!(format!("{error:#}").contains("bytes long"), "{error:#}");
         assert!(backups(&ctx).is_empty());
-        assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "# precious\nversion = 2\n");
+        assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "# precious\nversion = 3\n");
     }
 
     /// No answer (end of input) aborts and writes nothing.
@@ -437,7 +433,7 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[daemon]\nsocket = \"{}\"\nforward_socket = \"{}\"\n",
+                "version = 3\n[daemon]\nsocket = \"{}\"\nforward_socket = \"{}\"\n",
                 custom.display(),
                 forward.display()
             ),
@@ -463,7 +459,7 @@ mod tests {
         };
         let found = detect(&env, &ctx.paths, std::slice::from_ref(&custom), &Known::default(), Areas::ALL);
         assert!(found.agents.is_empty());
-        let original = format!("version = 2\n[daemon]\nforward_socket = \"{}\"\n", forward.display());
+        let original = format!("version = 3\n[daemon]\nforward_socket = \"{}\"\n", forward.display());
         let own = own_sockets(&ctx.paths, Some(&original));
         assert!(own.contains(&forward) && own.contains(&ctx.paths.agent_socket), "{own:?}");
     }
@@ -498,7 +494,7 @@ mod tests {
         );
         let text = std::fs::read_to_string(&ctx.config_path).unwrap();
         assert!(text.contains("add_to = \"main\""), "{text}");
-        assert!(text.contains("name = \"main\"\nsocket = \"~/agents/ssh.sock\""), "{text}");
+        assert!(text.contains("[agent.main]\nsocket = \"~/agents/ssh.sock\""), "{text}");
         assert!(
             !text.contains("1password") && !text.contains("[source.") && !text.contains("[gpg]"),
             "{text}"
@@ -552,7 +548,7 @@ mod tests {
         let text = std::fs::read_to_string(&ctx.config_path).unwrap();
         let hint = text.find("# Next: a profile").unwrap();
         assert!(text.find("[profile.work]").unwrap() < hint, "{text}");
-        assert!(text.find("[[agent.upstream]]").unwrap() < hint, "{text}");
+        assert!(text.find("[agent.main]").unwrap() < hint, "{text}");
         assert!(text.ends_with("# no keys, no tokens, no gpg.\n"), "{text}");
     }
 

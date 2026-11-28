@@ -485,21 +485,19 @@ can be changed with ctl or by hand: ctl keeps your comments, writes only referen
 secrets, never the secrets, and writes nothing that does not validate.
 
 ```toml
-version = 2
+version = 3
 
-[agent]
-add_to = "fido"
+[agent-proxy]                               # the proxy as an agent
+add_to = "fido"                             # where ssh-add through the proxy goes
 
-[[agent.upstream]]
-name   = "1password"
+# The agents behind the proxy; their keys are offered in this order.
+[agent.1password]
 socket = "~/.1password/agent.sock"
 
-[[agent.upstream]]
-name   = "yubikey"                          # OpenPGP card via gpg-agent
+[agent.yubikey]                             # OpenPGP card via gpg-agent
 socket = "gpgconf:agent-ssh-socket"
 
-[[agent.upstream]]
-name   = "fido"                             # ed25519-sk keys in ssh-agent
+[agent.fido]                                # ed25519-sk keys in ssh-agent
 socket = "~/.ssh/agent.sock"
 
 [gpg]                                       # only needed if a profile allows gpg
@@ -570,7 +568,8 @@ profile    = "build"
 | Setting                        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `[daemon]`                     | `socket`, `forward_socket`, `control_socket`, `audit_log`; defaults under `~/.local/state/credential-bridge/`                                                                                                                                                                                                                                                                                                                                                                          |
-| `[[agent.upstream]]`           | a real agent: a path, or `gpgconf:<socket name>`; without `[agent]` the proxy only hands out tokens                                                                                                                                                                                                                                                                                                                                                                                    |
+| `[agent.NAME]`                 | a real agent: `socket`, a path or `gpgconf:<socket name>`; keys in file order; without one the proxy only hands out tokens                                                                                                                                                                                                                                                                                                                                                             |
+| `agent-proxy.add_to`           | the agent `ssh-add` through the proxy goes to; without it `ssh-add` through the proxy fails                                                                                                                                                                                                                                                                                                                                                                                            |
 | `source.*.type`                | `github` (`auth = "gh"`, `"pat"`, `"app"`), `gitlab`, `forgejo`, `gitea`, `helper` (any git credential helper, e.g. `helper = "manager"`)                                                                                                                                                                                                                                                                                                                                              |
 | `source.*.user`                | for `auth = "gh"`: the gh account (GitHub login) whose tokens servers get, whichever account gh has active; without it the active one, which `gh auth switch` changes (`ctl check` warns while gh has several accounts for the host)                                                                                                                                                                                                                                                   |
 | `source.*.cache`               | `true` (default): tokens of `pat`, `app`, `gitlab`, `forgejo`, `gitea` sources stay in the bridge until `erase`, a lock or a reload changing the source; `false` (`source add … --no-cache`): each git request reads the vault (1Password: an approval each time) or mints an App token                                                                                                                                                                                                |
@@ -593,7 +592,7 @@ The commands for each part (`ctl` is `credential-bridge-ctl`):
 | a new file                      | `ctl init`                                                                                                                                                                                                                                                 |
 | the whole file                  | `ctl config show` (with built-in values), `config path`, `config check`, `config edit`                                                                                                                                                                     |
 | `[daemon]`                      | `ctl service set --audit-log PATH` (sockets and log change when the daemon restarts)                                                                                                                                                                       |
-| `[agent]`, `[[agent.upstream]]` | `ctl agent add NAME SOCKET [--add-to]`, `agent list`, `agent set --add-to NAME`, `remove`                                                                                                                                                                  |
+| `[agent.*]`, `[agent-proxy]`    | `ctl agent add NAME SOCKET [--add-to]`, `agent list`, `agent set --add-to NAME`, `remove`, `detect`                                                                                                                                                        |
 | `[source.*]`                    | `ctl source add github\|gitlab\|forgejo\|gitea\|helper NAME … [--confirm …]`, `list`, `show`, `set NAME [--user …] [--confirm …] [--cache\|--no-cache] [--host …] [--token REF] [--private-key REF] [--max-permission …]`, `remove`                        |
 | one server's rights             | `ctl grant SERVER ssh\|git\|gpg …`, `ctl revoke SERVER …` (writes the server's profile; `--own` copies it first, `--shared` changes it for every server using it)                                                                                          |
 | a new GitHub App and its source | `ctl source add github NAME --auth app --create --private-key REFERENCE` (no `--dry-run`)                                                                                                                                                                  |
@@ -607,8 +606,8 @@ The commands for each part (`ctl` is `credential-bridge-ctl`):
 Removing what something else still uses (a profile a server has, a source a rule names,
 an agent `add_to` or a profile names) is refused with the command that fixes it.
 `credential-bridge-ctl check` validates everything and names each problem with its place
-in the file. A configuration file of 0.1 is rejected with a clear message; there is no
-automatic migration.
+in the file. Only the current format (`version = 3`) is read; while credential-bridge is
+in beta, an older file is refused and nothing is migrated.
 
 ## Questions
 
@@ -700,15 +699,6 @@ Yes. Copy `credential-bridge-remote` for its platform (in a release package unde
 yourself with `known_host = "NAME"` (the server's name in your known_hosts) or
 `host_keys`. `credential-bridge-remote query` tells you whether the current
 `SSH_AUTH_SOCK` leads to the proxy.
-
-</details>
-
-<details>
-<summary><b>Coming from 0.1?</b></summary>
-
-Remove 0.1 first, then follow [Get started](#get-started); nothing is migrated. The
-steps are under 0.2.0 in the [changelog](CHANGELOG.md). The installers refuse to install
-over 0.1 until it is removed, and `ctl check` warns about a 0.1 service left behind.
 
 </details>
 

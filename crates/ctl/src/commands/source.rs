@@ -420,7 +420,7 @@ mod tests {
 
     use crate::commands::test_support::{context, fake_daemon, recording_daemon, write_config};
 
-    const TEXT: &str = "version = 2\n\n# where tokens come from\n[source.github]\ntype = \"github\"\nauth = \"gh\"\n\n\
+    const TEXT: &str = "version = 3\n\n# where tokens come from\n[source.github]\ntype = \"github\"\nauth = \"gh\"\n\n\
                         [profile.dev]\n\n[[profile.dev.git]]\nurl = \"https://github.com/*\"\nsource = \"github\"\n";
 
     fn run(ctx: &Context, command: SourceCommand) -> anyhow::Result<Report> {
@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(text(&ctx), TEXT);
     }
 
-    const GITLAB: &str = "version = 2\n\n[source.gl]\ntype = \"gitlab\"\nhost = \"gitlab.example.com\"\n\
+    const GITLAB: &str = "version = 3\n\n[source.gl]\ntype = \"gitlab\"\nhost = \"gitlab.example.com\"\n\
                           token = \"bw://gitlab/token\"\n\n[source.mgr]\ntype = \"helper\"\nhelper = \"manager\"\n";
 
     fn tested(error: Option<WorkerError>) -> Response {

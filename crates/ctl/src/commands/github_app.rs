@@ -579,7 +579,7 @@ mod tests {
         use credential_bridge_proto::ipc::{WorkerError, WorkerErrorKind};
 
         let (_dir, ctx) = context();
-        write_config(&ctx, "version = 2\n");
+        write_config(&ctx, "version = 3\n");
         let locked = WorkerError::new(WorkerErrorKind::Locked, "vault 1password is locked");
         let tested = Response::SourceTested(vec![SourceCheck {
             what: "op://Dev/app/key".into(),
@@ -635,7 +635,7 @@ mod tests {
         let mut bad = args();
         bad.org = Some("../x".into());
         assert!(github_app_create(&ctx, &bad, &mut Report::default()).is_err());
-        write_config(&ctx, "version = 2\n[source.my-org]\ntype = \"github\"\nauth = \"gh\"\n");
+        write_config(&ctx, "version = 3\n[source.my-org]\ntype = \"github\"\nauth = \"gh\"\n");
         assert!(
             github_app_create(&ctx, &args(), &mut Report::default())
                 .unwrap_err()

@@ -9,7 +9,7 @@ use credential_bridge_testutil::{Daemon, FakeAgent, Host, script, short_tempdir}
 
 /// One fake upstream, a pinned server with a git rule backed by a helper source.
 const CONFIG: &str = r#"
-version = 2
+version = 3
 
 [daemon]
 socket = "{dir}/s/agent.sock"
@@ -17,11 +17,10 @@ forward_socket = "{dir}/s/agent-forward.sock"
 control_socket = "{dir}/s/control.sock"
 audit_log = "{dir}/audit.log"
 
-[agent]
+[agent-proxy]
 add_to = "a"
 
-[[agent.upstream]]
-name = "a"
+[agent.a]
 socket = "{dir}/a.sock"
 
 [source.helper]

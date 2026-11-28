@@ -104,28 +104,28 @@ credential-bridged run         core: the only process with the sockets
   minutes are closed, and the rest of a request must arrive within 30 seconds of its
   first byte. `SIGHUP` reloads the configuration (reloads, also those from ctl, run one
   at a time and swap in one snapshot); remembered approvals are forgotten only when a
-  profile (including `profile.unregistered`) or a server changed. Open forwarded
-  connections with a server bind check each request against the current configuration
-  and known_hosts: if the bound host key still selects the same server with the same
-  profile (git rules and `signing` aside: rules are looked up per request, `signing`
-  only matters to ctl) and the upstreams are the same (and, with a gpg tunnel open, the
-  gpg-agent socket), the connection goes on under the new snapshot, so changed sources
-  and rules apply at once; otherwise the request is refused ("the server's configuration
-  changed; reconnect") and the connection ends, since keys it listed, approvals and a
-  gpg tunnel belong to the old profile. Changes to `[daemon]` and `[vault]` take effect
-  only after a restart, so ctl does not reload for them. `ctl service reload` sends the
-  same reload as control request Reload; unlike a restart (`service stop`,
-  `service start`) it keeps unlock sessions and the sockets. `SIGTERM` stops accepting,
-  ends agent and control connections that wait for their next request at once, gives
-  requests being handled 2 seconds to finish and aborts the rest, shuts the workers
-  down, writes the queued audit events (joining the writer thread) and removes the
-  sockets. Under systemd the daemon reports `READY`/`RELOADING`/`STOPPING` through
-  `NOTIFY_SOCKET`.
+  profile (including `profile.unregistered`), a server or a source changed. Open
+  forwarded connections with a server bind check each request against the current
+  configuration and known_hosts: if the bound host key still selects the same server
+  with the same profile (git rules and `signing` aside: rules are looked up per request,
+  `signing` only matters to ctl) and the upstreams are the same (and, with a gpg tunnel
+  open, the gpg-agent socket), the connection goes on under the new snapshot, so changed
+  sources and rules apply at once; otherwise the request is refused ("the server's
+  configuration changed; reconnect") and the connection ends, since keys it listed,
+  approvals and a gpg tunnel belong to the old profile. Changes to `[daemon]` and
+  `[vault]` take effect only after a restart, so ctl does not reload for them.
+  `ctl service reload` sends the same reload as control request Reload; unlike a restart
+  (`service stop`, `service start`) it keeps unlock sessions and the sockets. `SIGTERM`
+  stops accepting, ends agent and control connections that wait for their next request
+  at once, gives requests being handled 2 seconds to finish and aborts the rest, shuts
+  the workers down, writes the queued audit events (joining the writer thread) and
+  removes the sockets. Under systemd the daemon reports `READY`/`RELOADING`/`STOPPING`
+  through `NOTIFY_SOCKET`.
 - **Audit log** (`audit.rs`). Connections hand events to a writer thread and never wait
   for the disk; if its queue is full, events are counted and reported later as one
   `dropped` event. The writer reopens the file after log rotation.
-- **Status** (`control.rs`). `ctl status` and `ctl check` ask every upstream and the
-  vault worker at the same time and get an answer within 7 seconds: an upstream that
+- **Status** (`control.rs`). `ctl service status` and `ctl check` ask every upstream and
+  the vault worker at the same time and get an answer within 7 seconds: an upstream that
   does not answer in time is reported as `timeout`, a silent vault worker marks the
   vaults unavailable.
 - **Workers: re-exec, not fork** (`supervisor.rs`, `worker/`). The core starts its own
@@ -228,7 +228,7 @@ The daemon listens on two agent sockets with fixed roles:
 
 | Socket               | Used as                    | Server                                                                                                                               | Allowed                                                                               |
 | -------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
-| `agent.sock`         | `IdentityAgent`, `ssh-add` | none (your own logins, `ssh-add`)                                                                                                    | all keys, write commands to `agent.add_to`, no extensions                             |
+| `agent.sock`         | `IdentityAgent`, `ssh-add` | none (your own logins, `ssh-add`)                                                                                                    | all keys, write commands to `agent-proxy.add_to`, no extensions                       |
 | `agent-forward.sock` | `ForwardAgent`             | from a verified forwarding bind as the **first** message, from a local OpenSSH 8.9 or later, with a host key of one `[server.*]`     | the profile's keys, git and gpg; never write commands                                 |
 | `agent-forward.sock` | `ForwardAgent`             | the same bind, host key of no `[server.*]` entry, or of several (unregistered)                                                       | `profile.unregistered`: by default no keys; never tokens or gpg; the bridge is hidden |
 | `agent-forward.sock` | `ForwardAgent`             | no such bind (a local client that is not OpenSSH 8.9 or later, or a first message that is not a valid forwarding bind): unrecognised | nothing: an empty key list, no tokens, no gpg; the bridge is hidden                   |
@@ -524,10 +524,10 @@ from.
   listed keys makes the proxy list them first; a key outside the filtered list is never
   used.
 - **Write commands** (`ssh-add`, `-d`, `-D`, `-s`, `-e`) are accepted only on
-  `agent.sock` and go to `agent.add_to`, constraints included. On `agent-forward.sock`
-  every write command is refused. `ssh-add -x` and `-X` lock the proxy itself (see
-  [Approvals and locking](#approvals-and-locking)).
-- **Without `[agent]`** the key list is empty and only tokens and gpg are served.
+  `agent.sock` and go to `agent-proxy.add_to`, constraints included. On
+  `agent-forward.sock` every write command is refused. `ssh-add -x` and `-X` lock the
+  proxy itself (see [Approvals and locking](#approvals-and-locking)).
+- **Without `[agent.NAME]`** the key list is empty and only tokens and gpg are served.
 - **Limits.** Messages up to 256 KiB as in OpenSSH, timeouts, nothing from message
   contents in the log.
 
@@ -1287,7 +1287,7 @@ $ credential-bridge-ctl log -f
   then a summary and whether to write; `--yes` or no terminal takes everything found.
   The detect commands write what was accepted as one change. init refuses an existing
   file unless `--force`, which validates the new file first and then keeps a timestamped
-  backup (a new name for each, never replacing one), and writes `version = 2`, what was
+  backup (a new name for each, never replacing one), and writes `version = 3`, what was
   accepted and a comment with the next commands; its output ends with the next steps,
   `service install` first while no daemon answers. Validation refuses an upstream whose
   socket is `daemon.socket` or `daemon.forward_socket`.
@@ -1476,26 +1476,24 @@ secrets from a **vault reference**.
 
 ```toml
 # ~/.config/credential-bridge/config.toml
-version = 2
+version = 3
 
 [daemon]
 socket         = "~/.local/state/credential-bridge/agent.sock"
 forward_socket = "~/.local/state/credential-bridge/agent-forward.sock"
 
-# ── Agent: which real agents sit behind the proxy ───────────────────
-[agent]
+# ── Agents: the proxy itself, and which real agents sit behind it ───
+[agent-proxy]
 add_to = "fido"                            # target for local ssh-add
 
-[[agent.upstream]]
-name   = "1password"
+# One table per agent; keys are offered in the order of the file.
+[agent.1password]
 socket = "~/.1password/agent.sock"         # Linux; macOS: under ~/Library/Group Containers
 
-[[agent.upstream]]
-name   = "yubikey"                         # OpenPGP card via gpg-agent
+[agent.yubikey]                            # OpenPGP card via gpg-agent
 socket = "gpgconf:agent-ssh-socket"
 
-[[agent.upstream]]
-name   = "fido"                            # ed25519-sk keys
+[agent.fido]                               # ed25519-sk keys
 socket = "~/.ssh/agent.sock"
 
 # ── gpg: only needed if a profile allows gpg ─────────────────────────
@@ -1599,29 +1597,29 @@ git_config = false                         # ctl does not touch git config there
   `profile.unregistered` shows no keys, asks for every signature, and never gives tokens
   or gpg (see
   [unregistered and unrecognised hosts](#unregistered-and-unrecognised-hosts)). The
-  example shows how to loosen it on purpose. `profile.default` from earlier development
-  versions is rejected with a message that points to `profile.unregistered`. A profile
-  without `ssh` shows no keys.
+  example shows how to loosen it on purpose. A profile without `ssh` shows no keys.
 - **Single keys.** `ssh.keys` entries are upstream names or single keys: a SHA256
   fingerprint (`SHA256:…`, as `ssh-add -l` prints it) or a public key line, kept as its
   fingerprint; a certificate line counts by the key inside it. Other hashes (`MD5:`,
   `SHA512:`) are refused. Whether a key exists cannot be checked when loading (an agent
   may be locked); such a key is simply not shown, and `ctl check` warns about every
   fingerprint no upstream lists while the daemon runs.
-- **Validation** (`crates/config`) runs in stages: TOML syntax, detection of a 0.1 file,
-  version, schema (unknown keys are errors) and semantic checks, which report every
-  problem with its dotted location at once. A loaded configuration is always valid:
-  references resolve, `per = "owner"` only with `owner/*` patterns, rule permissions
-  only for App sources and within `max_permissions`, a rule's host equals its source's
-  host, `[gpg]` exists if a profile allows gpg, every server has exactly one of
-  `known_host` (one host name or `[host]:port`, no pattern or list) and `host_keys`
-  (non-empty, no key pinned twice or for two servers), `profile.unregistered` has no git
-  rules, gpg, signing or hops for git and gpg, `[vault.keepassxc]` paths are absolute
-  and, on macOS, `database` is set if a `keepassxc://` reference is used. A missing file
-  is an empty configuration (token-only, every server gets nothing).
-- **0.1 files** (no `version`, or `[[remote]]` tables) are rejected with a clear
-  message; there is no migration. Removing 0.1 is described under 0.2.0 in the
-  [changelog](../CHANGELOG.md).
+- **Validation** (`crates/config`) runs in stages: TOML syntax, version, schema (unknown
+  keys are errors) and semantic checks, which report every problem with its dotted
+  location at once. A loaded configuration is always valid: references resolve,
+  `per = "owner"` only with `owner/*` patterns, rule permissions only for App sources
+  and within `max_permissions`, a rule's host equals its source's host, `[gpg]` exists
+  if a profile allows gpg, every server has exactly one of `known_host` (one host name
+  or `[host]:port`, no pattern or list) and `host_keys` (non-empty, no key pinned twice
+  or for two servers), `profile.unregistered` has no git rules, gpg, signing or hops for
+  git and gpg, `[vault.keepassxc]` paths are absolute and, on macOS, `database` is set
+  if a `keepassxc://` reference is used. A missing file is an empty configuration
+  (token-only, every server gets nothing).
+- **Version.** The file is `version = 3`: `[agent-proxy]` holds `add_to`, and each agent
+  is a table `[agent.NAME]` with its `socket`, in the order its keys are offered (the
+  order of the file, which the TOML spec leaves open for tables). A file without
+  `version` or with another one is refused; while credential-bridge is in beta, nothing
+  is kept for older formats and nothing is migrated.
 
 ## Security rules
 
@@ -1750,4 +1748,4 @@ These points need a real system:
 | Other secrets            | Not carried (Docker, npm, databases)                                                                                                      | deferred because it widens the attack surface                                                                                 |
 | Platforms                | Local Linux and macOS; Linux servers; Windows later, prepared via interfaces                                                              | Windows can be added as a third implementation of the platform interfaces                                                     |
 | Tests                    | VM tests with sk-dummy, fuzzing, hardware checklist before releases                                                                       | FIDO2 and agent forwarding are testable without hardware; everything from servers is parsed by fuzzed code                    |
-| 0.1                      | Hard cut, no migration of the 0.1 `config.toml`, no clean-up on servers                                                                   | transport and configuration changed completely; the [README](../README.md#questions) describes removing 0.1                   |
+| 0.1                      | Hard cut, no migration of the 0.1 `config.toml`, no clean-up on servers                                                                   | transport and configuration changed completely                                                                                |

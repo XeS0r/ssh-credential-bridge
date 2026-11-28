@@ -16,26 +16,23 @@ fn paths() -> Paths {
 /// elided host keys are replaced by real (fake) keys.
 fn design_example() -> String {
     let example = r#"# ~/.config/credential-bridge/config.toml
-version = 2
+version = 3
 
 [daemon]
 socket         = "~/.local/state/credential-bridge/agent.sock"
 forward_socket = "~/.local/state/credential-bridge/agent-forward.sock"
 
 # ── Agent: which real agents sit behind the proxy ───────────────────
-[agent]
+[agent-proxy]
 add_to = "fido"                            # target for local ssh-add
 
-[[agent.upstream]]
-name   = "1password"
+[agent.1password]
 socket = "~/.1password/agent.sock"         # Linux; macOS: under ~/Library/Group Containers
 
-[[agent.upstream]]
-name   = "yubikey"                         # OpenPGP card via gpg-agent
+[agent.yubikey]                         # OpenPGP card via gpg-agent
 socket = "gpgconf:agent-ssh-socket"
 
-[[agent.upstream]]
-name   = "fido"                            # ed25519-sk keys
+[agent.fido]                            # ed25519-sk keys
 socket = "~/.ssh/agent.sock"
 
 # ── gpg: only needed if a profile allows gpg ─────────────────────────
@@ -291,14 +288,14 @@ fn design_example_parses_completely() {
 
 #[test]
 fn minimal_configuration_and_defaults() {
-    let config = parse("version = 2\n");
+    let config = parse("version = 3\n");
     assert_eq!(config, Config::empty(&paths()));
     assert_eq!(config.agent, None);
     assert_eq!(config.profile_for(None), Some(&Profile::unregistered()));
 
     let config = parse(
         r#"
-version = 2
+version = 3
 [gpg]
 [source.gh]
 type = "github"
@@ -346,7 +343,7 @@ fn unregistered_profile_is_built_in() {
 
 #[test]
 fn unregistered_profile_overrides_single_fields() {
-    let base = "version = 2\n[agent]\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/run/fido.sock\"\n";
+    let base = "version = 3\n[agent]\n[agent.fido]\nsocket = \"/run/fido.sock\"\n";
     // The loosening example of docs/architecture.md and the README.
     let config =
         parse(&format!("{base}[profile.unregistered]\nssh = {{ keys = [\"fido\"], confirm = \"8h\" }}\n"));
@@ -392,7 +389,7 @@ fn unregistered_profile_overrides_single_fields() {
 #[test]
 fn unregistered_profile_never_gets_tokens_or_gpg() {
     let p = problems(
-        r#"version = 2
+        r#"version = 3
 [gpg]
 [source.gh]
 type = "github"
@@ -423,17 +420,10 @@ profile = "unregistered"
 }
 
 #[test]
-fn profile_default_is_rejected() {
-    let p = problems("version = 2\n[profile.default]\nssh = { keys = \"all\" }\n");
-    assert_problem(&p, "profile.default", "profile.unregistered");
-    assert_eq!(p.len(), 1, "{p:#?}");
-}
-
-#[test]
 fn daemon_paths_are_expanded() {
     let config = parse(
         r#"
-version = 2
+version = 3
 [daemon]
 socket = "/run/x/agent.sock"
 forward_socket = "~/fwd.sock"
@@ -451,7 +441,7 @@ audit_log = "~/log/audit.log"
 fn source_kinds_and_defaults() {
     let config = parse(
         r#"
-version = 2
+version = 3
 [source.ghe]
 type = "github"
 auth = "app"
@@ -503,7 +493,7 @@ helper = "manager"
 fn cache_is_optional_for_sources_the_bridge_caches() {
     let config = parse(
         r#"
-version = 2
+version = 3
 [source.pat]
 type = "github"
 auth = "pat"
@@ -541,7 +531,7 @@ auth = "gh"
 
     let p = problems(
         r#"
-version = 2
+version = 3
 [source.gh]
 type = "github"
 auth = "gh"
@@ -566,7 +556,7 @@ cache = true
 fn first_matching_rule_wins() {
     let config = parse(
         r#"
-version = 2
+version = 3
 [source.gh]
 type = "github"
 auth = "gh"
@@ -616,7 +606,7 @@ source = "gcm"
 #[test]
 fn servers_follow_known_hosts_or_pin_keys() {
     let text = format!(
-        "version = 2\n[profile.p]\n[server.a]\nhost_keys = [\"{} a@host\", \"{}\"]\nprofile = \"p\"\n\
+        "version = 3\n[profile.p]\n[server.a]\nhost_keys = [\"{} a@host\", \"{}\"]\nprofile = \"p\"\n\
          [server.b]\nknown_host = \"[b.example]:2222\"\nprofile = \"p\"\n\
          [server.c]\nknown_host = \"c\"\nknown_hosts_files = [\"~/.ssh/work\", \"/etc/ssh/work\"]\nprofile = \"p\"\n",
         test_key(1),
@@ -643,7 +633,7 @@ fn servers_follow_known_hosts_or_pin_keys() {
 #[test]
 fn known_host_is_lowercased() {
     let config = parse(
-        "version = 2\n[profile.p]\n[server.a]\nknown_host = \"[Build.Example]:2222\"\nprofile = \"p\"\n",
+        "version = 3\n[profile.p]\n[server.a]\nknown_host = \"[Build.Example]:2222\"\nprofile = \"p\"\n",
     );
     let ServerKeys::KnownHost(known) = &config.servers["a"].keys else { panic!() };
     assert_eq!(known.name, "[build.example]:2222");
@@ -662,7 +652,7 @@ fn known_host_is_lowercased() {
 #[test]
 fn the_same_known_host_twice_is_a_warning() {
     let config = parse(
-        "version = 2\n[profile.p]\n[server.a]\nknown_host = \"box\"\nprofile = \"p\"\n\
+        "version = 3\n[profile.p]\n[server.a]\nknown_host = \"box\"\nprofile = \"p\"\n\
          [server.b]\nknown_host = \"BOX\"\nprofile = \"p\"\n\
          [server.c]\nknown_host = \"box\"\nknown_hosts_files = [\"/etc/ssh/other\"]\nprofile = \"p\"\n\
          [server.d]\nknown_host = \"other\"\nprofile = \"p\"\n",
@@ -682,7 +672,7 @@ fn the_same_known_host_twice_is_a_warning() {
 #[test]
 fn known_host_and_host_keys_exclude_each_other() {
     let p = problems(&format!(
-        "version = 2\n[profile.p]\n[server.both]\nknown_host = \"both\"\nhost_keys = [\"{}\"]\nprofile = \"p\"\n\
+        "version = 3\n[profile.p]\n[server.both]\nknown_host = \"both\"\nhost_keys = [\"{}\"]\nprofile = \"p\"\n\
          [server.none]\nprofile = \"p\"\n\
          [server.files]\nhost_keys = [\"{}\"]\nknown_hosts_files = [\"/k\"]\nprofile = \"p\"\n\
          [server.pattern]\nknown_host = \"*.example.com\"\nprofile = \"p\"\n\
@@ -703,61 +693,62 @@ fn known_host_and_host_keys_exclude_each_other() {
 }
 
 #[test]
-fn legacy_configurations_are_rejected() {
-    let legacy = r#"
-backend = "gh"
-
-[[remote]]
-name = "buildserver"
-allow = ["https://github.com/my-org/*"]
-"#;
-    let err = Config::parse(legacy, &paths()).unwrap_err();
-    assert!(matches!(err, ConfigError::Legacy { .. }), "{err:?}");
-    assert!(err.to_string().contains("0.1"));
-
-    // A `remote` key wins even with a version.
-    let mixed = "version = 2\n[[remote]]\nname = \"x\"\n";
-    assert!(matches!(Config::parse(mixed, &paths()), Err(ConfigError::Legacy { .. })));
-
-    // 0.1 without remotes, only top-level settings.
-    assert!(matches!(Config::parse("timeout_secs = 5\n", &paths()), Err(ConfigError::Legacy { .. })));
-}
-
-#[test]
 fn empty_documents_are_empty_configurations() {
     assert_eq!(parse(""), Config::empty(&paths()));
     assert_eq!(parse("# only a comment\n\n"), Config::empty(&paths()));
 }
 
+/// `[agent-proxy]` holds add_to, `[agent.NAME]` one agent each, in the order of the file
+/// (not sorted).
+#[test]
+fn agents_in_file_order() {
+    let v3 = parse(
+        "version = 3\n[agent-proxy]\nadd_to = \"zeta\"\n[agent.zeta]\nsocket = \"/z.sock\"\n\
+         [agent.alpha]\nsocket = \"gpgconf:agent-ssh-socket\"\n",
+    );
+    let agent = v3.agent.as_ref().unwrap();
+    assert_eq!(agent.add_to.as_deref(), Some("zeta"));
+    let names: Vec<&str> = agent.upstreams.iter().map(|upstream| upstream.name.as_str()).collect();
+    assert_eq!(names, ["zeta", "alpha"]);
+    // Only [agent-proxy] (no agents yet) still makes an agent section.
+    assert_eq!(parse("version = 3\n[agent-proxy]\n").agent.unwrap().upstreams, []);
+
+    let p = problems("version = 3\n[agent]\nadd_to = \"a\"\n[agent.a]\nsocket = \"/a.sock\"\nname = \"a\"\n");
+    assert_problem(&p, "agent.add_to", "add_to belongs in [agent-proxy]");
+    assert_problem(&p, "agent.a", "name");
+}
+
 #[test]
 fn version_is_checked() {
-    for (text, expected) in [("version = 1\n", 1), ("version = 3\n", 3)] {
+    for (text, expected) in [("version = 2\n", 2), ("version = 4\n", 4), ("timeout_secs = 5\n", 0)] {
         match Config::parse(text, &paths()) {
             Err(ConfigError::Version { version, .. }) => assert_eq!(version, expected),
             other => panic!("{other:?}"),
         }
     }
+    // Only the current version is read.
+    Config::parse("version = 3\n", &paths()).unwrap();
     let err = Config::parse("version = \"2\"\n", &paths()).unwrap_err();
     assert!(matches!(&err, ConfigError::Syntax { message, .. } if message.contains("integer")), "{err:?}");
 }
 
 #[test]
 fn syntax_and_schema_errors() {
-    let err = Config::parse("version = 2\n[daemon\n", &paths()).unwrap_err();
+    let err = Config::parse("version = 3\n[daemon\n", &paths()).unwrap_err();
     assert!(matches!(&err, ConfigError::Syntax { path, .. } if path == Path::new("<string>")));
 
     for (text, hint) in [
-        ("version = 2\nunknown = 1\n", "unknown"),
-        ("version = 2\n[daemon]\nsockets = \"/x\"\n", "sockets"),
-        ("version = 2\n[profile.p]\nssh = { keys = \"all\", confrim = \"8h\" }\n", "confrim"),
-        ("version = 2\n[profile.p]\nhops = { ssh = \"yes\" }\n", "ssh"),
-        ("version = 2\n[server.s]\nprofile = 1\n", "profile"),
+        ("version = 3\nunknown = 1\n", "unknown"),
+        ("version = 3\n[daemon]\nsockets = \"/x\"\n", "sockets"),
+        ("version = 3\n[profile.p]\nssh = { keys = \"all\", confrim = \"8h\" }\n", "confrim"),
+        ("version = 3\n[profile.p]\nhops = { ssh = \"yes\" }\n", "ssh"),
+        ("version = 3\n[server.s]\nprofile = 1\n", "profile"),
         (
-            "version = 2\n[profile.p]\n[[profile.p.git]]\nurl = \"https://x\"\nsource = \"s\"\nper = \"org\"\n",
+            "version = 3\n[profile.p]\n[[profile.p.git]]\nurl = \"https://x\"\nsource = \"s\"\nper = \"org\"\n",
             "org",
         ),
         (
-            "version = 2\n[source.s]\ntype = \"github\"\nauth = \"app\"\nmax_permissions = { contents = \"all\" }\n",
+            "version = 3\n[source.s]\ntype = \"github\"\nauth = \"app\"\nmax_permissions = { contents = \"all\" }\n",
             "all",
         ),
     ] {
@@ -781,15 +772,15 @@ fn load_from_files() {
     let config = Config::load(&missing, &paths()).unwrap();
     assert_eq!(config.servers.len(), 2);
 
-    let legacy = dir.path().join("legacy.toml");
-    std::fs::write(&legacy, "[[remote]]\nname = \"x\"\n").unwrap();
-    match Config::load(&legacy, &paths()) {
-        Err(ConfigError::Legacy { path }) => assert_eq!(path, legacy),
+    let old = dir.path().join("old.toml");
+    std::fs::write(&old, "version = 2\n").unwrap();
+    match Config::load(&old, &paths()) {
+        Err(ConfigError::Version { path, version: 2 }) => assert_eq!(path, old),
         other => panic!("{other:?}"),
     }
 
     let invalid = dir.path().join("invalid.toml");
-    std::fs::write(&invalid, "version = 2\n[server.s]\nhost_keys = []\nprofile = \"p\"\n").unwrap();
+    std::fs::write(&invalid, "version = 3\n[server.s]\nhost_keys = []\nprofile = \"p\"\n").unwrap();
     match Config::load(&invalid, &paths()) {
         Err(err @ ConfigError::Invalid { .. }) => {
             assert!(err.to_string().starts_with(&invalid.display().to_string()), "{err}");
@@ -805,15 +796,11 @@ fn load_from_files() {
 fn reference_problems() {
     let p = problems(
         r#"
-version = 2
-[agent]
+version = 3
+[agent-proxy]
 add_to = "nope"
-[[agent.upstream]]
-name = "a"
+[agent.a]
 socket = "/run/a.sock"
-[[agent.upstream]]
-name = "a"
-socket = "/run/b.sock"
 [profile.p]
 ssh = { keys = ["a", "missing"] }
 [[profile.p.git]]
@@ -824,24 +811,23 @@ host_keys = []
 profile = "absent"
 "#,
     );
-    assert_problem(&p, "agent.add_to", "\"nope\"");
-    assert_problem(&p, "agent.upstream[1].name", "defined twice");
+    assert_problem(&p, "agent-proxy.add_to", "\"nope\"");
     assert_problem(&p, "profile.p.ssh.keys", "\"missing\"");
     assert_problem(&p, "profile.p.git[0].source", "\"unknown\"");
     assert_problem(&p, "server.s.profile", "\"absent\"");
     assert_problem(&p, "server.s.host_keys", "no host key");
-    assert_eq!(p.len(), 6, "{p:#?}");
+    assert_eq!(p.len(), 5, "{p:#?}");
 }
 
 #[test]
 fn gpg_needs_a_gpg_table() {
-    let p = problems("version = 2\n[profile.p]\ngpg = [\"decrypt\"]\n");
+    let p = problems("version = 3\n[profile.p]\ngpg = [\"decrypt\"]\n");
     assert_problem(&p, "profile.p.gpg", "no [gpg] table");
 }
 
 #[test]
 fn ssh_keys_need_an_agent_block() {
-    let p = problems("version = 2\n[profile.p]\nssh = { keys = [\"yubikey\"] }\n");
+    let p = problems("version = 3\n[profile.p]\nssh = { keys = [\"yubikey\"] }\n");
     assert_problem(&p, "profile.p.ssh.keys", "\"yubikey\"");
 }
 
@@ -849,12 +835,10 @@ fn ssh_keys_need_an_agent_block() {
 fn value_problems() {
     let p = problems(
         r#"
-version = 2
-[[agent.upstream]]
-name = "bad name"
+version = 3
+[agent."bad name"]
 socket = "relative.sock"
-[[agent.upstream]]
-name = "g"
+[agent.g]
 socket = "gpgconf:homedir"
 [source.tok]
 type = "github"
@@ -885,9 +869,9 @@ host_keys = ["ssh-ed25519 AAAAC3Nz…"]
 profile = "p"
 "#,
     );
-    assert_problem(&p, "agent.upstream[0].name", "invalid upstream name");
-    assert_problem(&p, "agent.upstream[0].socket", "not absolute");
-    assert_problem(&p, "agent.upstream[1].socket", "gpgconf:homedir");
+    assert_problem(&p, "agent.bad name", "invalid agent name");
+    assert_problem(&p, "agent.bad name.socket", "not absolute");
+    assert_problem(&p, "agent.g.socket", "gpgconf:homedir");
     assert_problem(&p, "source.tok.token", "plaintext-token");
     assert_problem(&p, "source.weird.type", "unknown type");
     assert_problem(&p, "source.nohost.host", "needs host");
@@ -907,7 +891,7 @@ profile = "p"
 fn broken_source_is_reported_once() {
     let p = problems(
         r#"
-version = 2
+version = 3
 [source.ci]
 type = "github"
 auth = "pat"
@@ -923,7 +907,7 @@ source = "ci"
 }
 
 const RULE_SOURCES: &str = r#"
-version = 2
+version = 3
 [source.app]
 type = "github"
 auth = "app"
@@ -1006,7 +990,7 @@ fn rule_host_must_match_source() {
 fn source_values_are_checked() {
     let p = problems(
         r#"
-version = 2
+version = 3
 [source.a]
 type = "github"
 auth = "app"
@@ -1048,7 +1032,7 @@ token = "bw://a/b"
 #[test]
 fn duplicate_host_keys_are_rejected() {
     let text = format!(
-        "version = 2\n[profile.p]\n[server.a]\nhost_keys = [\"{k}\"]\nprofile = \"p\"\n\
+        "version = 3\n[profile.p]\n[server.a]\nhost_keys = [\"{k}\"]\nprofile = \"p\"\n\
          [server.b]\nhost_keys = [\"{k} other\"]\nprofile = \"p\"\n\
          [server.c]\nhost_keys = [\"{j}\", \"{j}\"]\nprofile = \"p\"\n",
         k = test_key(1),
@@ -1063,7 +1047,7 @@ fn duplicate_host_keys_are_rejected() {
 fn socket_problems() {
     let long = format!("/{}", "s".repeat(120));
     let p = problems(&format!(
-        "version = 2\n[daemon]\nsocket = \"{long}\"\nforward_socket = \"/run/x.sock\"\n\
+        "version = 3\n[daemon]\nsocket = \"{long}\"\nforward_socket = \"/run/x.sock\"\n\
          control_socket = \"/run/x.sock\"\naudit_log = \"audit.log\"\n[gpg]\nsocket = \"{long}\"\n"
     ));
     assert_problem(&p, "daemon.socket", "bytes long");
@@ -1082,34 +1066,31 @@ fn upstream_must_not_be_the_proxy() {
     std::fs::write(&own, "").unwrap();
     std::os::unix::fs::symlink(&own, &link).unwrap();
     let p = problems(&format!(
-        "version = 2\n[daemon]\nsocket = \"{}\"\nforward_socket = \"/run/fwd.sock\"\n\
-         [[agent.upstream]]\nname = \"a\"\nsocket = \"{}\"\n\
-         [[agent.upstream]]\nname = \"b\"\nsocket = \"/run/fwd.sock\"\n\
-         [[agent.upstream]]\nname = \"c\"\nsocket = \"/run/other.sock\"\n",
+        "version = 3\n[daemon]\nsocket = \"{}\"\nforward_socket = \"/run/fwd.sock\"\n\
+         [agent.a]\nsocket = \"{}\"\n\
+         [agent.b]\nsocket = \"/run/fwd.sock\"\n\
+         [agent.c]\nsocket = \"/run/other.sock\"\n",
         own.display(),
         link.display()
     ));
-    assert_problem(&p, "agent.upstream[0].socket", "is the proxy's own socket (daemon.socket = ");
+    assert_problem(&p, "agent.a.socket", "is the proxy's own socket (daemon.socket = ");
     assert_problem(
         &p,
-        "agent.upstream[1].socket",
+        "agent.b.socket",
         "/run/fwd.sock is the proxy's own socket (daemon.forward_socket = /run/fwd.sock)",
     );
-    assert!(!p.iter().any(|problem| problem.location == "agent.upstream[2].socket"), "{p:#?}");
+    assert!(!p.iter().any(|problem| problem.location == "agent.c.socket"), "{p:#?}");
 
     // The default daemon sockets count too.
     let paths = paths();
-    let p = problems(&format!(
-        "version = 2\n[[agent.upstream]]\nname = \"a\"\nsocket = \"{}\"\n",
-        paths.agent_socket.display()
-    ));
-    assert_problem(&p, "agent.upstream[0].socket", "daemon.socket");
+    let p = problems(&format!("version = 3\n[agent.a]\nsocket = \"{}\"\n", paths.agent_socket.display()));
+    assert_problem(&p, "agent.a.socket", "daemon.socket");
 }
 
 #[test]
 fn names_are_checked() {
     let text = format!(
-        "version = 2\n[source.\"my org\"]\ntype = \"helper\"\nhelper = \"x\"\n[profile.\"a/b\"]\n\
+        "version = 3\n[source.\"my org\"]\ntype = \"helper\"\nhelper = \"x\"\n[profile.\"a/b\"]\n\
          [server.\"x y\"]\nhost_keys = [\"{}\"]\nprofile = \"a/b\"\n",
         test_key(1)
     );
@@ -1144,7 +1125,7 @@ fn validate_hand_built_configuration() {
 #[test]
 fn invalid_error_lists_every_problem() {
     let err =
-        Config::parse("version = 2\n[server.s]\nhost_keys = []\nprofile = \"p\"\n", &paths()).unwrap_err();
+        Config::parse("version = 3\n[server.s]\nhost_keys = []\nprofile = \"p\"\n", &paths()).unwrap_err();
     let text = err.to_string();
     assert!(text.starts_with("<string>: 2 problem(s): "), "{text}");
     assert!(text.contains("server.s.profile: "), "{text}");
@@ -1154,7 +1135,7 @@ fn invalid_error_lists_every_problem() {
 fn api_url_must_use_port_443() {
     let p = problems(
         r#"
-version = 2
+version = 3
 [source.port]
 type = "github"
 auth = "app"
@@ -1177,7 +1158,7 @@ max_permissions = { contents = "read" }
 
 #[test]
 fn keepassxc_vault_settings() {
-    let base = "version = 2\n";
+    let base = "version = 3\n";
     assert_eq!(parse(base).vault, VaultConfig::default());
     let config = parse(&format!("{base}[vault.keepassxc]\ndatabase = \"/data/db.kdbx\"\n"));
     assert_eq!(config.vault.keepassxc.database.as_deref(), Some(Path::new("/data/db.kdbx")));
@@ -1201,7 +1182,7 @@ fn keepassxc_vault_settings() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn keepassxc_database_is_required_on_macos() {
-    let text = "version = 2
+    let text = "version = 3
 
 [source.forge]
 type  = \"forgejo\"
@@ -1224,7 +1205,7 @@ token = \"op://CI/gh/credential\"
     assert!(validate::check_on(&with_database, &BTreeSet::new(), TargetOs::MacOs).is_empty());
 
     // Without a keepassxc:// reference nothing is required.
-    let unused = parse("version = 2\n");
+    let unused = parse("version = 3\n");
     assert!(validate::check_on(&unused, &BTreeSet::new(), TargetOs::MacOs).is_empty());
 }
 
@@ -1233,7 +1214,7 @@ token = \"op://CI/gh/credential\"
 #[test]
 fn daemon_settings_ignore_the_rest_of_the_file() {
     let default = DaemonConfig::from_paths(&paths());
-    let custom = "version = 2\n[daemon]\nsocket = \"~/run/bridge.sock\"\ncontrol_socket = \"/run/c.sock\"\n\
+    let custom = "version = 3\n[daemon]\nsocket = \"~/run/bridge.sock\"\ncontrol_socket = \"/run/c.sock\"\n\
                   forward_socket = \"~/run/f.sock\"\naudit_log = \"~/audit.log\"\n";
     let expected = DaemonConfig {
         socket: "/home/u/run/bridge.sock".into(),
@@ -1247,8 +1228,8 @@ fn daemon_settings_ignore_the_rest_of_the_file() {
         format!("{custom}[profile.x]\nssh = {{ keys = 7 }}\n[source.y]\ntype = \"nope\"\n");
     assert!(Config::parse(&broken_elsewhere, &paths()).is_err());
     assert_eq!(daemon_settings_in(&broken_elsewhere, &paths()), expected);
-    assert_eq!(daemon_settings_in("version = 2\n", &paths()), default);
-    let forward = daemon_settings_in("version = 2\n[daemon]\nforward_socket = \"/x\"\n", &paths());
+    assert_eq!(daemon_settings_in("version = 3\n", &paths()), default);
+    let forward = daemon_settings_in("version = 3\n[daemon]\nforward_socket = \"/x\"\n", &paths());
     assert_eq!(forward, DaemonConfig { forward_socket: "/x".into(), ..default.clone() });
     // Not TOML, or not a string, or relative: nothing can be trusted, the default is used.
     assert_eq!(daemon_settings_in("[daemon\nsocket = \"/x\"", &paths()), default);
@@ -1268,13 +1249,11 @@ fn single_keys_by_fingerprint_or_public_key_line() {
     let fingerprint = key(1).fingerprint(ssh_key::HashAlg::Sha256);
     let config = parse(&format!(
         r#"
-version = 2
+version = 3
 [agent]
-[[agent.upstream]]
-name = "fido"
+[agent.fido]
 socket = "/run/fido.sock"
-[[agent.upstream]]
-name = "op"
+[agent.op]
 socket = "/run/op.sock"
 [profile.p]
 ssh = {{ keys = ["fido", "{fingerprint}", "{} me@laptop", "fido"] }}
@@ -1311,7 +1290,7 @@ ssh = {{ keys = ["fido", "{fingerprint}", "{} me@laptop", "fido"] }}
 
     // Only fingerprints: no upstream is shown whole.
     let only = parse(&format!(
-        "version = 2\n[agent]\n[[agent.upstream]]\nname = \"op\"\nsocket = \"/run/op.sock\"\n\
+        "version = 3\n[agent]\n[agent.op]\nsocket = \"/run/op.sock\"\n\
          [profile.p]\nssh = {{ keys = [\"{fingerprint}\"] }}\n"
     ));
     let p = &only.profiles["p"];
@@ -1325,10 +1304,9 @@ ssh = {{ keys = ["fido", "{fingerprint}", "{} me@laptop", "fido"] }}
 fn single_key_problems() {
     let p = problems(
         r#"
-version = 2
+version = 3
 [agent]
-[[agent.upstream]]
-name = "a"
+[agent.a]
 socket = "/run/a.sock"
 [profile.p]
 ssh = { keys = ["a", "MD5:12:34:56", "SHA256:AAAA", "ssh-ed25519 broken"] }
@@ -1343,7 +1321,7 @@ ssh = { keys = ["a", "MD5:12:34:56", "SHA256:AAAA", "ssh-ed25519 broken"] }
 #[test]
 fn gh_sources_take_an_account() {
     let config = parse(
-        "version = 2\n[source.work]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\n\
+        "version = 3\n[source.work]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\n\
          [source.active]\ntype = \"github\"\nauth = \"gh\"\n",
     );
     assert_eq!(
@@ -1353,7 +1331,7 @@ fn gh_sources_take_an_account() {
     assert_eq!(config.sources["active"].kind, SourceKind::GithubGh { host: "github.com".into(), user: None });
 
     let p = problems(
-        "version = 2\n[source.bad]\ntype = \"github\"\nauth = \"gh\"\nuser = \"-x\"\n\
+        "version = 3\n[source.bad]\ntype = \"github\"\nauth = \"gh\"\nuser = \"-x\"\n\
          [source.pat]\ntype = \"github\"\nauth = \"pat\"\ntoken = \"op://a/b/c\"\nuser = \"andre\"\n",
     );
     assert_problem(&p, "source.bad.user", "not a GitHub login");
@@ -1370,7 +1348,7 @@ fn gh_sources_take_an_account() {
 fn gpg_keys_by_keygrip() {
     const A: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
     let config = parse(&format!(
-        "version = 2\n[gpg]\n[profile.p]\ngpg = {{ allow = [\"sign\"], keys = [\"{}\", \"{A}\"] }}\n\
+        "version = 3\n[gpg]\n[profile.p]\ngpg = {{ allow = [\"sign\"], keys = [\"{}\", \"{A}\"] }}\n\
          [profile.q]\ngpg = [\"decrypt\"]\n",
         A.to_ascii_lowercase()
     ));
@@ -1390,7 +1368,7 @@ fn gpg_keys_by_keygrip() {
     );
 
     let p = problems(&format!(
-        "version = 2\n[gpg]\n[profile.a]\ngpg = {{ keys = [\"{A}\"] }}\n\
+        "version = 3\n[gpg]\n[profile.a]\ngpg = {{ keys = [\"{A}\"] }}\n\
          [profile.b]\ngpg = {{ allow = [\"sign\"], keys = [\"ABCD\", \"me@example.com\"] }}\n\
          [profile.c]\ngpg = {{ allow = [\"sign\"], keys = [] }}\n\
          [profile.d]\ngpg = {{ allow = [\"encrypt\"] }}\n"
@@ -1401,7 +1379,7 @@ fn gpg_keys_by_keygrip() {
     assert_problem(&p, "profile.c.gpg.keys", "keys = [] allows no key");
     assert_problem(&p, "profile.d.gpg.allow", "unknown gpg operation \"encrypt\"");
     let p = problems(
-        "version = 2\n[gpg]\n[profile.e]\ngpg = { allow = [\"sign\"], key = [] }\n\
+        "version = 3\n[gpg]\n[profile.e]\ngpg = { allow = [\"sign\"], key = [] }\n\
          [profile.f]\ngpg = \"sign\"\n[profile.g]\ngpg = [1]\n",
     );
     assert_problem(&p, "profile.e.gpg", "unknown field `key`");
@@ -1414,13 +1392,11 @@ fn confirm_per_key_token_gpg_and_hops() {
     let fingerprint = key(1).fingerprint(ssh_key::HashAlg::Sha256);
     let config = parse(&format!(
         r#"
-version = 2
+version = 3
 [agent]
-[[agent.upstream]]
-name = "fido"
+[agent.fido]
 socket = "/run/fido.sock"
-[[agent.upstream]]
-name = "op"
+[agent.op]
 socket = "/run/op.sock"
 [gpg]
 [source.gh]
@@ -1487,7 +1463,7 @@ gpg = {{ allow = ["sign"], confirm = "8h" }}
 /// fingerprint or key line.
 #[test]
 fn table_upstream_entries_are_names() {
-    let base = "version = 2\n[agent]\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/run/fido.sock\"\n[profile.p]\n";
+    let base = "version = 3\n[agent]\n[agent.fido]\nsocket = \"/run/fido.sock\"\n[profile.p]\n";
     let config =
         parse(&format!("{base}ssh = {{ keys = [{{ upstream = \" fido \", confirm = \"always\" }}] }}\n"));
     let ssh = config.profiles["p"].ssh.as_ref().unwrap();
@@ -1502,10 +1478,9 @@ fn table_upstream_entries_are_names() {
 fn confirm_problems() {
     let p = problems(
         r#"
-version = 2
+version = 3
 [agent]
-[[agent.upstream]]
-name = "fido"
+[agent.fido]
 socket = "/run/fido.sock"
 [gpg]
 [source.a]

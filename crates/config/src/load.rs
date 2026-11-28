@@ -1,6 +1,6 @@
 //! Parsing and validation.
 //!
-//! Parsing runs in stages: TOML syntax, 0.1 detection and version check on the generic
+//! Parsing runs in stages: TOML syntax and version check on the generic
 //! TOML table, then the schema (serde, unknown keys rejected), then conversion into the
 //! model, which collects every problem it finds, and finally the semantic checks of
 //! [`crate::validate`].
@@ -34,10 +34,6 @@ pub(crate) const GPGCONF_PREFIX: &str = "gpgconf:";
 
 /// Default `[gpg] socket`.
 const DEFAULT_GPG_SOCKET: &str = "agent-extra-socket";
-
-/// The name of the profile 0.2 development versions used for unknown servers; now
-/// rejected in favour of [`UNREGISTERED_PROFILE`].
-const REMOVED_DEFAULT_PROFILE: &str = "default";
 
 /// Whether `login` can be a GitHub login as gh names accounts: ASCII letters, digits
 /// and hyphens, not at either end and not two in a row, at most 39 characters. GitHub
@@ -79,13 +75,13 @@ impl Config {
     /// Parses and validates configuration text. `paths` supplies the home directory for
     /// `~/` expansion and the `[daemon]` defaults.
     ///
-    /// Order of checks: TOML syntax ([`ConfigError::Syntax`]); then 0.1 detection
-    /// ([`ConfigError::Legacy`]: no `version` key, or a `remote` key; a document without
-    /// any key is an empty configuration); then [`ConfigError::Version`]; then the schema
+    /// Order of checks: TOML syntax ([`ConfigError::Syntax`]; a document without any key
+    /// is an empty configuration); then [`ConfigError::Version`]; then the schema
     /// ([`ConfigError::Syntax`], unknown keys and wrong types are errors); then all
     /// semantic rules, collected into one [`ConfigError::Invalid`]:
     ///
-    /// - names (upstream, source, profile, server) match `[A-Za-z0-9._-]+`;
+    /// - names (agent, profile, server) match `[A-Za-z0-9._-]+`, source names may also
+    ///   contain `@` (`host@login`);
     /// - references resolve (`profile`, `source`, `add_to`, upstream names in `ssh.keys`);
     /// - single keys in `ssh.keys` are SHA256 fingerprints or public key lines;
     /// - URL patterns, secret references, host keys and durations parse;
@@ -93,7 +89,7 @@ impl Config {
     /// - rule `permissions` only for App sources and within `max_permissions`;
     /// - a rule's host equals its source's host;
     /// - `[gpg]` present if a profile allows gpg;
-    /// - no `profile.default` (removed; `profile.unregistered` replaces it), no git rules,
+    /// - no git rules,
     ///   gpg, signing, `hops.git` or `hops.gpg` in `profile.unregistered`, and no server
     ///   with `profile = "unregistered"`;
     /// - socket paths absolute after expansion and at most
@@ -165,11 +161,8 @@ pub(crate) fn parse_at(text: &str, paths: &Paths, path: &Path) -> Result<Config,
     if table.is_empty() {
         return Ok(Config::empty(paths));
     }
-    if table.contains_key("remote") {
-        return Err(ConfigError::Legacy { path: path.to_owned() });
-    }
     match table.get("version") {
-        None => return Err(ConfigError::Legacy { path: path.to_owned() }),
+        None => return Err(ConfigError::Version { path: path.to_owned(), version: 0 }),
         Some(toml::Value::Integer(version)) if *version == i64::from(CONFIG_VERSION) => {}
         Some(toml::Value::Integer(version)) => {
             return Err(ConfigError::Version { path: path.to_owned(), version: *version });
@@ -182,8 +175,19 @@ pub(crate) fn parse_at(text: &str, paths: &Paths, path: &Path) -> Result<Config,
         }
     }
     let raw: RawConfig = toml::from_str(text).map_err(syntax)?;
+    // `[agent.NAME]` in file order: the order keys are offered in.
+    let agent_order: Vec<String> = text
+        .parse::<toml_edit::DocumentMut>()
+        .ok()
+        .and_then(|doc| {
+            doc.get("agent")
+                .and_then(toml_edit::Item::as_table_like)
+                .map(|agent| agent.iter().map(|(name, _)| name.to_owned()).collect())
+        })
+        .unwrap_or_default();
 
-    let mut converter = Converter { paths, problems: Vec::new(), broken_sources: BTreeSet::new() };
+    let mut converter =
+        Converter { paths, problems: Vec::new(), broken_sources: BTreeSet::new(), agent_order };
     let config = converter.config(raw);
     let mut problems = converter.problems;
     let checked = validate::check(&config, &converter.broken_sources);
@@ -215,7 +219,10 @@ struct RawConfig {
     #[allow(dead_code)]
     version: i64,
     daemon: Option<RawDaemon>,
-    agent: Option<RawAgent>,
+    #[serde(rename = "agent-proxy")]
+    agent_proxy: Option<RawAgentProxy>,
+    /// `[agent.NAME]` tables, read one by one in file order.
+    agent: Option<toml::Table>,
     gpg: Option<RawGpg>,
     #[serde(default)]
     vault: RawVault,
@@ -238,16 +245,14 @@ struct RawDaemon {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawAgent {
+struct RawAgentProxy {
     add_to: Option<String>,
-    #[serde(default)]
-    upstream: Vec<RawUpstream>,
 }
 
+/// `[agent.NAME]`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawUpstream {
-    name: String,
+struct RawAgentEntry {
     socket: String,
 }
 
@@ -416,6 +421,8 @@ struct Converter<'a> {
     problems: Vec<Problem>,
     /// Sources that could not be converted; rules naming them are not checked further.
     broken_sources: BTreeSet<String>,
+    /// The names in `[agent]`, in file order.
+    agent_order: Vec<String>,
 }
 
 impl Converter<'_> {
@@ -423,16 +430,38 @@ impl Converter<'_> {
         self.problems.push(Problem::new(location, message));
     }
 
+    /// The agents: `[agent-proxy]` and `[agent.NAME]`. `None` if the file has neither.
+    fn agent(&mut self, agent: Option<toml::Table>, proxy: Option<RawAgentProxy>) -> Option<AgentConfig> {
+        if agent.is_none() && proxy.is_none() {
+            return None;
+        }
+        let mut entries = agent.unwrap_or_default();
+        let mut upstreams = Vec::new();
+        let order = std::mem::take(&mut self.agent_order);
+        for name in order
+            .iter()
+            .chain(entries.keys().filter(|name| !order.contains(*name)).cloned().collect::<Vec<_>>().iter())
+        {
+            let Some(value) = entries.remove(name) else { continue };
+            let loc = format!("agent.{name}");
+            if !matches!(value, toml::Value::Table(_)) {
+                let hint = if name == "add_to" { "; add_to belongs in [agent-proxy]" } else { "" };
+                self.problem(&loc, format!("{loc} must be a table: [agent.{name}] with socket = …{hint}"));
+                continue;
+            }
+            match value.try_into::<RawAgentEntry>() {
+                Ok(entry) => {
+                    upstreams.push(Upstream { name: name.clone(), socket: self.socket_spec(&entry.socket) })
+                }
+                Err(error) => self.problem(&loc, error.message().to_owned()),
+            }
+        }
+        Some(AgentConfig { add_to: proxy.and_then(|proxy| proxy.add_to), upstreams })
+    }
+
     fn config(&mut self, raw: RawConfig) -> Config {
         let daemon = self.daemon(raw.daemon.unwrap_or_default());
-        let agent = raw.agent.map(|agent| AgentConfig {
-            add_to: agent.add_to,
-            upstreams: agent
-                .upstream
-                .into_iter()
-                .map(|u| Upstream { name: u.name, socket: self.socket_spec(&u.socket) })
-                .collect(),
-        });
+        let agent = self.agent(raw.agent, raw.agent_proxy);
         let gpg = raw.gpg.map(|gpg| GpgConfig {
             socket: gpg
                 .socket
@@ -461,14 +490,6 @@ impl Converter<'_> {
             }
         }
         let mut raw_profiles = raw.profile;
-        if raw_profiles.remove(REMOVED_DEFAULT_PROFILE).is_some() {
-            self.problem(
-                format!("profile.{REMOVED_DEFAULT_PROFILE}"),
-                "profile.default was removed: hosts without a [server.*] entry get the built-in \
-                 profile.unregistered (no keys, a dialog for every signature, no tokens, no gpg); \
-                 to loosen it, write [profile.unregistered], e.g. ssh = { keys = [\"fido\"], confirm = \"8h\" }",
-            );
-        }
         let unregistered = match raw_profiles.remove(UNREGISTERED_PROFILE) {
             Some(raw) => self.profile(UNREGISTERED_PROFILE, raw, &Profile::unregistered()),
             None => Profile::unregistered(),

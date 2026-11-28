@@ -34,7 +34,7 @@ pub fn agent(ctx: &Context, command: &AgentCommand, report: &mut Report) -> anyh
 /// `agent add NAME SOCKET [--add-to]`.
 fn agent_add(ctx: &Context, args: &AgentAddArgs, report: &mut Report) -> anyhow::Result<()> {
     let socket = socket_value(&args.socket)?;
-    let summary = format!("[[agent.upstream]] {} added", args.name);
+    let summary = format!("[agent.{}] added", args.name);
     apply(ctx, args.write.dry_run, report, &summary, |doc| {
         doc.add_upstream(&args.name, &socket)?;
         if args.add_to {
@@ -61,7 +61,7 @@ fn agent_set(ctx: &Context, args: &AgentSetArgs, report: &mut Report) -> anyhow:
     if args.no_add_to {
         changes.push("add_to removed".to_owned());
     }
-    apply(ctx, args.write.dry_run, report, &format!("[agent] {}", changes.join(", ")), |doc| {
+    apply(ctx, args.write.dry_run, report, &format!("agents: {}", changes.join(", ")), |doc| {
         if let (Some(name), Some(socket)) = (&args.name, &socket) {
             doc.set_upstream_socket(name, socket)?;
         }
@@ -78,7 +78,7 @@ fn agent_set(ctx: &Context, args: &AgentSetArgs, report: &mut Report) -> anyhow:
 
 /// `agent remove NAME`.
 fn agent_remove(ctx: &Context, args: &NameWriteArgs, report: &mut Report) -> anyhow::Result<()> {
-    let summary = format!("[[agent.upstream]] {} removed", args.name);
+    let summary = format!("[agent.{}] removed", args.name);
     apply(ctx, args.write.dry_run, report, &summary, |doc| doc.remove_upstream(&args.name))?;
     Ok(())
 }
@@ -201,7 +201,7 @@ pub(crate) fn agent_table(rows: &[AgentRow]) -> String {
         .collect();
     let name_width = names.iter().map(String::len).max().unwrap_or(0).max(8);
     let socket_width = rows.iter().map(|row| row.socket.chars().count()).max().unwrap_or(0).max(6);
-    let mut out = format!("{:<name_width$}  {:<socket_width$}  KEYS  STATUS\n", "UPSTREAM", "SOCKET");
+    let mut out = format!("{:<name_width$}  {:<socket_width$}  KEYS  STATUS\n", "AGENT", "SOCKET");
     for (row, name) in rows.iter().zip(&names) {
         let keys = row.keys.map_or("-".to_owned(), |keys| keys.to_string());
         out.push_str(&format!(
@@ -218,8 +218,8 @@ mod tests {
     use crate::cli::WriteArgs;
     use crate::commands::test_support::{context, write_config};
 
-    const TEXT: &str = "version = 2\n\n# my agents\n[agent]\nadd_to = \"main\"   # ssh-add\n\n\
-                        [[agent.upstream]]\nname = \"main\"\nsocket = \"~/agents/main.sock\"\n\n\
+    const TEXT: &str = "version = 3\n\n# my agents\n[agent-proxy]\nadd_to = \"main\"   # ssh-add\n\n\
+                        [agent.main]\nsocket = \"~/agents/main.sock\"\n\n\
                         [profile.dev]\nssh = { keys = [\"main\"] }\n";
 
     fn run(ctx: &Context, command: AgentCommand) -> anyhow::Result<Report> {
@@ -242,8 +242,8 @@ mod tests {
         write_config(&ctx, TEXT);
         run(&ctx, add("sk", "/run/sk.sock", true, false)).unwrap();
         let text = std::fs::read_to_string(&ctx.config_path).unwrap();
-        assert!(text.contains("# my agents\n[agent]\nadd_to = \"sk\"   # ssh-add\n"), "{text}");
-        assert!(text.contains("[[agent.upstream]]\nname = \"sk\"\nsocket = \"/run/sk.sock\"\n"), "{text}");
+        assert!(text.contains("# my agents\n[agent-proxy]\nadd_to = \"sk\"   # ssh-add\n"), "{text}");
+        assert!(text.contains("[agent.sk]\nsocket = \"/run/sk.sock\"\n"), "{text}");
 
         let set = AgentSetArgs {
             name: Some("sk".into()),
@@ -263,7 +263,7 @@ mod tests {
         run(&ctx, remove("sk")).unwrap();
         // main is add_to and shown by profile dev: refused, with the fixes.
         let message = format!("{:#}", run(&ctx, remove("main")).unwrap_err());
-        assert!(message.contains("agent.add_to, profile.dev.ssh.keys"), "{message}");
+        assert!(message.contains("agent-proxy.add_to, profile.dev.ssh.keys"), "{message}");
         assert!(message.contains("credential-bridge-ctl profile key remove dev main"), "{message}");
         assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), TEXT);
     }
@@ -273,7 +273,7 @@ mod tests {
         let (_dir, ctx) = context();
         write_config(&ctx, TEXT);
         let report = run(&ctx, add("sk", "/run/sk.sock", false, true)).unwrap();
-        assert!(report.text.contains("+[[agent.upstream]]\n+name = \"sk\"\n"), "{}", report.text);
+        assert!(report.text.contains("+[agent.sk]\n+socket = \"/run/sk.sock\"\n"), "{}", report.text);
         assert!(
             run(&ctx, add("main", "/x", false, false)).unwrap_err().to_string().contains("already exists")
         );
@@ -304,8 +304,8 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[agent]\nadd_to = \"live\"\n[[agent.upstream]]\nname = \"live\"\nsocket = \"{}\"\n\
-                 [[agent.upstream]]\nname = \"gone\"\nsocket = \"~/gone.sock\"\n",
+                "version = 3\n[agent-proxy]\nadd_to = \"live\"\n[agent.live]\nsocket = \"{}\"\n\
+                 [agent.gone]\nsocket = \"~/gone.sock\"\n",
                 socket.display()
             ),
         );
@@ -350,7 +350,7 @@ mod tests {
         }];
         assert_eq!(
             agent_table(&rows),
-            "UPSTREAM    SOCKET    KEYS  STATUS\na (add_to)  ~/a.sock  2     ok\n"
+            "AGENT       SOCKET    KEYS  STATUS\na (add_to)  ~/a.sock  2     ok\n"
         );
         assert!(agent_table(&[]).contains("agent add NAME SOCKET"));
     }

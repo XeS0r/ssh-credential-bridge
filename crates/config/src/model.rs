@@ -14,7 +14,7 @@ use crate::key_entry::{KeyEntry, key_fingerprint};
 use crate::pattern::{GitTarget, UrlPattern};
 use crate::secret_ref::SecretRef;
 
-/// The whole configuration (`version = 2`).
+/// The whole configuration (`version = 3`).
 ///
 /// Invariants after loading: every `profile` named by a server exists in `profiles`;
 /// every `source` named by a rule exists; `agent.add_to` and every upstream entry in
@@ -25,7 +25,8 @@ use crate::secret_ref::SecretRef;
 pub struct Config {
     /// `[daemon]`.
     pub daemon: DaemonConfig,
-    /// `[agent]`; `None` means token-only mode: the proxy answers an empty key list.
+    /// `[agent-proxy]` and `[agent.NAME]`; `None` means token-only mode: the proxy answers
+    /// an empty key list.
     pub agent: Option<AgentConfig>,
     /// `[gpg]`; required if any profile allows gpg.
     pub gpg: Option<GpgConfig>,
@@ -167,17 +168,17 @@ pub enum SocketSpec {
     Gpgconf(String),
 }
 
-/// `[agent]`.
+/// `[agent-proxy]` and the `[agent.NAME]` tables.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AgentConfig {
     /// `add_to`: upstream that receives `ssh-add` write commands from `agent.sock`.
     /// `None`: write commands other than lock/unlock fail.
     pub add_to: Option<String>,
-    /// `[[agent.upstream]]`, in file order (the key list keeps this order).
+    /// `[agent.NAME]`, in file order (the key list keeps this order).
     pub upstreams: Vec<Upstream>,
 }
 
-/// `[[agent.upstream]]`.
+/// `[agent.NAME]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
     /// `name`: unique; referenced by `add_to` and `ssh.keys`.

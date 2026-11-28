@@ -69,18 +69,17 @@ fn config(host_keys: &[String]) -> String {
     let host_keys = host_keys.iter().map(|key| format!("{key:?}")).collect::<Vec<_>>().join(", ");
     format!(
         r#"
-version = 2
+version = 3
 [daemon]
 socket = "{{dir}}/s/agent.sock"
 forward_socket = "{{dir}}/s/agent-forward.sock"
 control_socket = "{{dir}}/s/control.sock"
 audit_log = "{{dir}}/audit.log"
 
-[agent]
+[agent-proxy]
 add_to = "openssh"
 
-[[agent.upstream]]
-name = "openssh"
+[agent.openssh]
 socket = "{{dir}}/openssh.sock"
 
 [profile.srv]

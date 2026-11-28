@@ -278,7 +278,7 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[profile.dev]\n[server.box]\nknown_host = \"box\"\nknown_hosts_files = [\"{}\"]\n\
+                "version = 3\n[profile.dev]\n[server.box]\nknown_host = \"box\"\nknown_hosts_files = [\"{}\"]\n\
                  profile = \"dev\"\n[server.pinned]\nhost_keys = [\"{}\"]\nprofile = \"dev\"\n",
                 known_hosts.display(),
                 test_key(2)
@@ -368,7 +368,7 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[profile.dev]\n[server.box]\nknown_host = \"box\"\nknown_hosts_files = [\"{}\"]\n\
+                "version = 3\n[profile.dev]\n[server.box]\nknown_host = \"box\"\nknown_hosts_files = [\"{}\"]\n\
                  profile = \"dev\"\n",
                 locked.display()
             ),

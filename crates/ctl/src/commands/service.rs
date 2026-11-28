@@ -14,7 +14,6 @@ use super::change::tilde;
 use super::server::{Node, draw};
 use super::{CONTROL_TIMEOUT, Context, connect, daemon_config, load_config};
 use crate::cli::UnitCommand;
-use crate::report::Line;
 
 /// File name of the daemon binary.
 const DAEMON_BINARY: &str = "credential-bridged";
@@ -66,13 +65,6 @@ pub fn service(ctx: &Context, command: &UnitCommand) -> anyhow::Result<()> {
         UnitCommand::Install => {
             manager.install(&spec)?;
             println!("installed {} ({}) and started it", unit.display(), manager.name());
-            if let Some(line) = leftover_v01_line(ctx) {
-                eprintln!(
-                    "warning: {}\n  {}",
-                    line.detail,
-                    line.hint.unwrap_or_default().replace('\n', "\n  ")
-                );
-            }
         }
         UnitCommand::Uninstall => {
             manager.uninstall(&spec)?;
@@ -148,46 +140,6 @@ pub(crate) fn restart(ctx: &Context) -> anyhow::Result<()> {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-}
-
-/// The service definitions credential-bridge 0.1 wrote that are still there: its
-/// systemd unit (under the user manager's `XDG_CONFIG_HOME`, `~/.config` by default)
-/// and its launchd plist. Its daemon may still run next to this one.
-fn leftover_v01(ctx: &Context) -> Vec<PathBuf> {
-    let home = &ctx.paths.home;
-    let config_home = ctx.paths.config_file.parent().and_then(Path::parent).unwrap_or(home);
-    let mut found: Vec<PathBuf> = Vec::new();
-    for path in [
-        config_home.join("systemd/user/credential-bridged.service"),
-        home.join(".config/systemd/user/credential-bridged.service"),
-        home.join("Library/LaunchAgents/local.credential-bridge.daemon.plist"),
-    ] {
-        if path.exists() && !found.contains(&path) {
-            found.push(path);
-        }
-    }
-    found
-}
-
-/// A warning about [`leftover_v01`] with the removal steps of CHANGELOG.md (0.2.0), if
-/// there is any (`check`, `service install`).
-pub(crate) fn leftover_v01_line(ctx: &Context) -> Option<Line> {
-    let found = leftover_v01(ctx);
-    if found.is_empty() {
-        return None;
-    }
-    let list: Vec<String> = found.iter().map(|path| path.display().to_string()).collect();
-    Some(
-        Line::warn(
-            "0.1 service",
-            format!("credential-bridge 0.1's service is still installed: {}", list.join(", ")),
-        )
-        .with_hint(
-            "stop it and delete the file (CHANGELOG.md, 0.2.0): \
-             systemctl --user disable --now credential-bridged.service (Linux) or \
-             launchctl bootout gui/$(id -u)/local.credential-bridge.daemon (macOS)",
-        ),
-    )
 }
 
 /// `service status`: the service and, while the daemon answers, what it runs, as a tree.
@@ -424,32 +376,6 @@ mod tests {
         let spec = spec_for(&ctx, PathBuf::from("/opt/bin/credential-bridged"), TargetOs::MacOs);
         assert_eq!(spec.args, vec!["--config", "/etc/cb.toml", "run"]);
         assert_eq!(spec.log_file, Some(ctx.paths.state_dir.join("daemon.log")));
-    }
-
-    /// A unit or plist that 0.1 left behind is named with the removal steps.
-    #[test]
-    fn warns_about_a_leftover_v01_service() {
-        let (_dir, ctx) = context();
-        assert!(leftover_v01_line(&ctx).is_none());
-        let unit = ctx.paths.home.join(".config/systemd/user/credential-bridged.service");
-        let plist = ctx.paths.home.join("Library/LaunchAgents/local.credential-bridge.daemon.plist");
-        for path in [&unit, &plist] {
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "").unwrap();
-        }
-        let line = leftover_v01_line(&ctx).unwrap();
-        assert_eq!(line.status, crate::report::Status::Warn);
-        assert_eq!(
-            line.detail,
-            format!(
-                "credential-bridge 0.1's service is still installed: {}, {}",
-                unit.display(),
-                plist.display()
-            )
-        );
-        let hint = line.hint.unwrap();
-        assert!(hint.contains("systemctl --user disable --now credential-bridged.service"), "{hint}");
-        assert!(hint.contains("CHANGELOG.md, 0.2.0"), "{hint}");
     }
 
     const VAULTS: &[(String, String)] = &[];

@@ -114,11 +114,11 @@ impl Checker<'_> {
     fn agent(&mut self) {
         let Some(agent) = &self.config.agent else { return };
         let mut seen = BTreeSet::new();
-        for (i, upstream) in agent.upstreams.iter().enumerate() {
-            let loc = format!("agent.upstream[{i}]");
-            self.name(&format!("{loc}.name"), "upstream", &upstream.name);
+        for upstream in &agent.upstreams {
+            let loc = format!("agent.{}", upstream.name);
+            self.name(&loc, "agent", &upstream.name);
             if !seen.insert(upstream.name.as_str()) {
-                self.problem(format!("{loc}.name"), format!("upstream {:?} is defined twice", upstream.name));
+                self.problem(&loc, format!("agent {:?} is defined twice", upstream.name));
             }
             self.socket_spec(&format!("{loc}.socket"), &upstream.socket);
             if let SocketSpec::Path(path) = &upstream.socket {
@@ -128,7 +128,7 @@ impl Checker<'_> {
         if let Some(add_to) = &agent.add_to
             && !seen.contains(add_to.as_str())
         {
-            self.problem("agent.add_to", format!("{add_to:?} is not an [[agent.upstream]] name"));
+            self.problem("agent-proxy.add_to", format!("{add_to:?} is not an agent ([agent.NAME])"));
         }
     }
 
@@ -263,7 +263,7 @@ impl Checker<'_> {
                 if !known {
                     self.problem(
                         format!("{loc}.ssh.keys"),
-                        format!("{name:?} is not an [[agent.upstream]] name or a SHA256 fingerprint"),
+                        format!("{name:?} is not an agent ([agent.NAME]) or a SHA256 fingerprint"),
                     );
                 }
             }

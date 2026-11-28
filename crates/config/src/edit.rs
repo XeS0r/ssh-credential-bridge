@@ -62,7 +62,7 @@ pub enum EditError {
     /// A table or entry the edit needs does not exist.
     #[error("no {table}")]
     NotFound {
-        /// What is missing, e.g. `source.my-org` or `[[agent.upstream]] "fido"`.
+        /// What is missing, e.g. `source.my-org` or `agent.fido`.
         table: String,
     },
     /// The edit would remove something other parts of the configuration still name.
@@ -94,7 +94,7 @@ pub enum EditError {
          credential-bridge-ctl config edit"
     )]
     Unsupported {
-        /// Dotted location, e.g. `agent.upstream`.
+        /// Dotted location, e.g. `agent`.
         location: String,
     },
     /// The edited document no longer validates; nothing was written.
@@ -138,7 +138,7 @@ pub struct ConfigDocument {
 }
 
 impl ConfigDocument {
-    /// Opens `path`; a missing file starts a new document containing `version = 2`.
+    /// Opens `path`; a missing file starts a new document containing `version = 3`.
     /// The file is read once; [`ConfigDocument::original_text`] is that text.
     pub fn open(path: &Path) -> Result<ConfigDocument, EditError> {
         let original = match std::fs::read_to_string(path) {
@@ -150,7 +150,7 @@ impl ConfigDocument {
     }
 
     /// A document for `path` from its content `original`, already read by the caller
-    /// (`None`: the file does not exist, and the document starts with `version = 2`).
+    /// (`None`: the file does not exist, and the document starts with `version = 3`).
     pub fn from_original(path: &Path, original: Option<String>) -> Result<ConfigDocument, EditError> {
         let text = original
             .as_deref()
@@ -419,7 +419,7 @@ mod tests {
     }
 
     const USER_TEXT: &str = r#"# my configuration
-version = 2
+version = 3
 
 # profiles are mine
 [profile.build]
@@ -433,7 +433,7 @@ ssh = { keys = "all" }
     fn missing_file_starts_versioned_document() {
         let dir = tempfile::tempdir().unwrap();
         let doc = ConfigDocument::open(&dir.path().join("config.toml")).unwrap();
-        assert_eq!(doc.to_text(), "version = 2\n");
+        assert_eq!(doc.to_text(), "version = 3\n");
     }
 
     /// The original text is what the caller read once, never a second read of the file.
@@ -443,14 +443,14 @@ ssh = { keys = "all" }
         let path = dir.path().join("config.toml");
         std::fs::write(&path, USER_TEXT).unwrap();
         let doc = ConfigDocument::open(&path).unwrap();
-        std::fs::write(&path, "version = 2\n# changed behind our back\n").unwrap();
+        std::fs::write(&path, "version = 3\n# changed behind our back\n").unwrap();
         assert_eq!(doc.original_text(), Some(USER_TEXT));
 
         // A broken original can be replaced; the new text must parse.
-        let doc = ConfigDocument::replacing(&path, Some("version = \n".into()), "version = 2\n[profile.x]\n")
+        let doc = ConfigDocument::replacing(&path, Some("version = \n".into()), "version = 3\n[profile.x]\n")
             .unwrap();
         assert_eq!(doc.original_text(), Some("version = \n"));
-        assert_eq!(doc.to_text(), "version = 2\n[profile.x]\n");
+        assert_eq!(doc.to_text(), "version = 3\n[profile.x]\n");
         assert!(doc.original_config(&paths(dir.path())).is_err());
         assert!(matches!(
             ConfigDocument::replacing(&path, None, "version = \n"),
@@ -460,7 +460,7 @@ ssh = { keys = "all" }
         let doc = ConfigDocument::from_original(&path, Some(USER_TEXT.to_owned())).unwrap();
         assert_eq!((doc.original_text(), doc.to_text().as_str()), (Some(USER_TEXT), USER_TEXT));
         let doc = ConfigDocument::from_original(&path, None).unwrap();
-        assert_eq!((doc.original_text(), doc.to_text().as_str()), (None, "version = 2\n"));
+        assert_eq!((doc.original_text(), doc.to_text().as_str()), (None, "version = 3\n"));
     }
 
     #[test]
@@ -693,7 +693,7 @@ ssh = { keys = "all" }
         let dotfiles = dir.path().join("dotfiles");
         std::fs::create_dir(&dotfiles).unwrap();
         let real = dotfiles.join("config.toml");
-        std::fs::write(&real, "# mine\nversion = 2\n").unwrap();
+        std::fs::write(&real, "# mine\nversion = 3\n").unwrap();
         let config_dir = dir.path().join("config");
         std::fs::create_dir(&config_dir).unwrap();
         let link = config_dir.join("config.toml");
@@ -722,7 +722,7 @@ ssh = { keys = "all" }
         let store = dir.path().join("store");
         std::fs::create_dir(&store).unwrap();
         let real = store.join("config.toml");
-        std::fs::write(&real, "version = 2\n").unwrap();
+        std::fs::write(&real, "version = 3\n").unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o444)).unwrap();
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o555)).unwrap();
         let link = dir.path().join("config.toml");
@@ -738,11 +738,11 @@ ssh = { keys = "all" }
             let message = error.to_string();
             assert!(message.contains("is a link to") && message.contains("home-manager"), "{message}");
             assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-            assert_eq!(std::fs::read_to_string(&real).unwrap(), "version = 2\n");
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), "version = 3\n");
 
             // A read-only file that is not a link is refused too.
             let plain = dir.path().join("plain.toml");
-            std::fs::write(&plain, "version = 2\n").unwrap();
+            std::fs::write(&plain, "version = 3\n").unwrap();
             std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o444)).unwrap();
             let mut doc = ConfigDocument::open(&plain).unwrap();
             app_source(&mut doc);
@@ -751,7 +751,7 @@ ssh = { keys = "all" }
                 error.to_string().starts_with(&format!("{} is not writable", plain.display())),
                 "{error}"
             );
-            assert_eq!(std::fs::read_to_string(&plain).unwrap(), "version = 2\n");
+            assert_eq!(std::fs::read_to_string(&plain).unwrap(), "version = 3\n");
         }
         std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
     }

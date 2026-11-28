@@ -5,6 +5,19 @@ use std::path::{Path, PathBuf};
 /// The command ssh runs in `Match exec` to see whether the daemon is up.
 pub const ALIVE_COMMAND: &str = "credential-bridge-ctl service alive";
 
+/// The line numbers (from 1) of an ssh config text that still run `daemon alive`, the
+/// name of [`ALIVE_COMMAND`] before 0.3.0: such a `Match exec` never holds now. Pure.
+pub fn stale_alive_lines(text: &str) -> Vec<usize> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            let line = line.trim_start();
+            !line.starts_with('#') && line.contains("credential-bridge-ctl daemon alive")
+        })
+        .map(|(number, _)| number + 1)
+        .collect()
+}
+
 /// The snippet printed by `server ssh-config` (`docs/architecture.md`, section "ssh configuration"):
 /// `IdentityAgent` for all hosts and `ForwardAgent` for `servers`; with `fallback`, the
 /// `Match exec "credential-bridge-ctl service alive"` form followed by a `Host *` block using the
@@ -196,6 +209,15 @@ mod tests {
             "Host *\n  IdentityAgent ~/.local/state/credential-bridge/agent.sock\n\n\
              Host buildserver devbox\n  ForwardAgent ~/.local/state/credential-bridge/agent-forward.sock\n"
         );
+    }
+
+    #[test]
+    fn finds_the_old_alive_command() {
+        let text = "Match exec \"credential-bridge-ctl daemon alive\"\n  IdentityAgent x\n\
+                    # Match exec \"credential-bridge-ctl daemon alive\"\n\
+                    Match exec \"credential-bridge-ctl service alive\"\n\
+                    Match originalhost a exec \"/usr/bin/credential-bridge-ctl daemon alive\"\n";
+        assert_eq!(stale_alive_lines(text), [1, 5]);
     }
 
     #[test]

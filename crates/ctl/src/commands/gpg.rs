@@ -78,7 +78,7 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[gpg]\n[profile.build]\ngpg = [\"sign\"]\n\
+                "version = 3\n[gpg]\n[profile.build]\ngpg = [\"sign\"]\n\
                  [server.buildserver]\nhost_keys = [\"{}\"]\nprofile = \"build\"\n",
                 test_key(1)
             ),
@@ -103,7 +103,7 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[profile.dev]\n[server.devbox]\nhost_keys = [\"{}\"]\nprofile = \"dev\"\n",
+                "version = 3\n[profile.dev]\n[server.devbox]\nhost_keys = [\"{}\"]\nprofile = \"dev\"\n",
                 test_key(2)
             ),
         );

@@ -443,8 +443,8 @@ mod tests {
     };
     use crate::commands::test_support::{context, test_key, write_config};
 
-    const TEXT: &str = "version = 2\n\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n\n\
-                        [[agent.upstream]]\nname = \"op\"\nsocket = \"/op.sock\"\n\n[gpg]\n\n\
+    const TEXT: &str = "version = 3\n\n[agent.fido]\nsocket = \"/fido.sock\"\n\n\
+                        [agent.op]\nsocket = \"/op.sock\"\n\n[gpg]\n\n\
                         # for build machines\n[profile.build]\nssh = { keys = [\"fido\"] }   # the card\n";
 
     fn text(ctx: &Context) -> String {

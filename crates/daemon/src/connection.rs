@@ -679,7 +679,7 @@ mod tests {
     fn reload_config(dir: &std::path::Path, extra: &str) -> String {
         let dir = dir.display();
         format!(
-            "version = 2\n[daemon]\naudit_log = \"{dir}/audit.log\"\n\
+            "version = 3\n[daemon]\naudit_log = \"{dir}/audit.log\"\n\
              [source.helper]\ntype = \"helper\"\nhelper = \"{dir}/helper.sh\"\n\
              [profile.build]\nssh = {{ keys = \"all\" }}\n\
              [server.box]\nknown_host = \"box\"\nknown_hosts_files = [\"{dir}/known_hosts\"]\nprofile = \"build\"\n{extra}"
@@ -843,10 +843,7 @@ mod tests {
         // Another upstream.
         reload("", strict);
         let mut connection = bound(&core, &host).await;
-        let agent = format!(
-            "[agent]\n[[agent.upstream]]\nname = \"a\"\nsocket = \"{}/a.sock\"\n",
-            dir.path().display()
-        );
+        let agent = format!("[agent]\n[agent.a]\nsocket = \"{}/a.sock\"\n", dir.path().display());
         reload(&agent, strict);
         assert!(!follows(&mut connection).await);
 

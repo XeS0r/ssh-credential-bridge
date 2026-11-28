@@ -181,7 +181,7 @@ mod tests {
     fn config(dir: &Path, servers: &str) -> Arc<Config> {
         let vars = PathVars { home: Some(dir.as_os_str().to_owned()), ..PathVars::default() };
         let paths = Paths::from_vars(&vars, TargetOs::Linux).unwrap();
-        let text = format!("version = 2\n[profile.p]\n{servers}");
+        let text = format!("version = 3\n[profile.p]\n{servers}");
         Arc::new(Config::parse(&text, &paths).unwrap())
     }
 

@@ -29,7 +29,7 @@ const QUICK_TIMEOUT: Duration = Duration::from_secs(15);
 /// One upstream as resolved at start (`gpgconf:` already turned into a path).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamTarget {
-    /// `[[agent.upstream]]` name.
+    /// `[agent.NAME]` name.
     pub name: String,
     /// The socket path.
     pub socket: PathBuf,

@@ -62,9 +62,6 @@ pub fn check(ctx: &Context, args: &CheckArgs) -> anyhow::Result<ExitCode> {
 pub fn check_with(ctx: &Context, args: &CheckArgs, shell: &dyn RemoteShell, report: &mut Report) {
     let config = check_config(ctx, report);
     let status = check_daemon(ctx, config.as_ref(), report);
-    if let Some(line) = super::service::leftover_v01_line(ctx) {
-        report.push(line);
-    }
     let Some(config) = config else {
         for name in &args.servers {
             report.push(Line::fail(format!("server {name}"), "not checked: fix the configuration first"));
@@ -673,6 +670,22 @@ fn gpg_key_lines(config: &Config, keys: anyhow::Result<Vec<GpgKey>>) -> Vec<Line
 
 fn check_ssh_config(ctx: &Context, config: &Config, shell: &dyn RemoteShell, report: &mut Report) {
     let home = &ctx.paths.home;
+    // The fallback block of 0.2 ran `daemon alive`, now `service alive`.
+    if let Ok(text) = std::fs::read_to_string(home.join(".ssh/config")) {
+        for number in crate::ssh_config::stale_alive_lines(&text) {
+            report.push(
+                Line::warn(
+                    "ssh config",
+                    format!(
+                        "~/.ssh/config:{number} runs `credential-bridge-ctl daemon alive`, which is \
+                         `{}` now: that Match never holds",
+                        crate::ssh_config::ALIVE_COMMAND
+                    ),
+                )
+                .with_hint(format!("write {} there", crate::ssh_config::ALIVE_COMMAND)),
+            );
+        }
+    }
     if !config.servers.is_empty() {
         // Servers are recognised only behind OpenSSH 8.9 or later.
         report.push(ssh_client_line(shell));
@@ -789,10 +802,8 @@ mod tests {
 
     fn config_text() -> String {
         format!(
-            r#"version = 2
-[agent]
-[[agent.upstream]]
-name = "fido"
+            r#"version = 3
+[agent.fido]
 socket = "/nonexistent/agent.sock"
 
 [source.github]
@@ -916,7 +927,7 @@ profile = "build"
         let (_dir, ctx) = context();
         let fingerprint = "AAAA000000000000000000000000000000000001";
         let text = format!(
-            "version = 2\n[gpg]\n\
+            "version = 3\n[gpg]\n\
              [profile.good]\ngpg = {{ allow = [\"sign\"], keys = [\"{}\"] }}\n\
              [profile.typo]\ngpg = {{ allow = [\"sign\"], keys = [\"{fingerprint}\", \"{}\"] }}\n\
              [profile.all]\ngpg = [\"sign\"]\n",
@@ -945,7 +956,7 @@ profile = "build"
     #[test]
     fn gh_sources_against_the_accounts_of_gh() {
         let (_dir, ctx) = context();
-        let text = "version = 2\n\
+        let text = "version = 3\n\
             [source.active]\ntype = \"github\"\nauth = \"gh\"\n\
             [source.work]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\n\
             [source.gone]\ntype = \"github\"\nauth = \"gh\"\nuser = \"old\"\n\
@@ -980,7 +991,7 @@ profile = "build"
         // One account: no warning without user.
         let one = |_: &str| Some(vec![GhAccount { login: "andre".into(), active: true }]);
         let config =
-            Config::parse("version = 2\n[source.a]\ntype = \"github\"\nauth = \"gh\"\n", &ctx.paths).unwrap();
+            Config::parse("version = 3\n[source.a]\ntype = \"github\"\nauth = \"gh\"\n", &ctx.paths).unwrap();
         assert!(gh_source_lines(&config, &one).is_empty());
     }
 
@@ -1046,21 +1057,11 @@ profile = "build"
     #[test]
     fn invalid_configuration_fails() {
         let (_dir, ctx) = context();
-        write_config(&ctx, "version = 2\n[server.a]\nhost_keys = []\nprofile = \"nope\"\n");
+        write_config(&ctx, "version = 3\n[server.a]\nhost_keys = []\nprofile = \"nope\"\n");
         let mut report = Report::default();
         check_with(&ctx, &CheckArgs { servers: vec![], all: true }, &FakeShell::default(), &mut report);
         assert!(report.failed());
         assert!(report.lines.iter().any(|line| line.label == "config" && line.status == Status::Fail));
-
-        // A unit 0.1 left behind is warned about, also with a configuration that fails.
-        let unit = ctx.paths.home.join(".config/systemd/user/credential-bridged.service");
-        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
-        std::fs::write(&unit, "").unwrap();
-        let mut report = Report::default();
-        check_with(&ctx, &CheckArgs { servers: vec![], all: false }, &FakeShell::default(), &mut report);
-        let line = report.lines.iter().find(|line| line.label == "0.1 service").unwrap();
-        assert_eq!(line.status, Status::Warn);
-        assert!(line.detail.ends_with(&unit.display().to_string()), "{}", line.detail);
     }
 
     /// An upstream that is the proxy's own socket fails the check, as it fails loading.
@@ -1068,13 +1069,13 @@ profile = "build"
     fn upstream_that_is_the_proxy_fails() {
         let (_dir, ctx) = context();
         let own = ctx.paths.forward_socket.display().to_string();
-        write_config(&ctx, &format!("version = 2\n[[agent.upstream]]\nname = \"me\"\nsocket = \"{own}\"\n"));
+        write_config(&ctx, &format!("version = 3\n[agent.me]\nsocket = \"{own}\"\n"));
         let mut report = Report::default();
         check_config(&ctx, &mut report);
         assert!(report.failed());
         assert!(
             report.text.contains(&format!(
-                "agent.upstream[0].socket: {own} is the proxy's own socket (daemon.forward_socket = {own})"
+                "agent.me.socket: {own} is the proxy's own socket (daemon.forward_socket = {own})"
             )),
             "{}",
             report.text
@@ -1286,7 +1287,7 @@ profile = "build"
         assert_eq!((line.status, line.detail.as_str()), (Status::Ok, "no keys, no tokens, no gpg"));
 
         let (_dir, ctx) = context();
-        let base = "version = 2\n[agent]\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/run/f.sock\"\n";
+        let base = "version = 3\n[agent]\n[agent.fido]\nsocket = \"/run/f.sock\"\n";
         let parse = |extra: &str| Config::parse(&format!("{base}{extra}"), &ctx.paths).unwrap();
         let line = unregistered_line(&parse(
             "[profile.unregistered]\nssh = { keys = [\"fido\"], confirm = \"8h\" }\n",
@@ -1308,7 +1309,7 @@ profile = "build"
     fn unregistered_entry_confirm_never_is_warned() {
         let (_dir, ctx) = context();
         let config = Config::parse(
-            "version = 2\n[agent]\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n\
+            "version = 3\n[agent]\n[agent.fido]\nsocket = \"/fido.sock\"\n\
              [profile.unregistered]\nssh = { keys = [{ upstream = \"fido\", confirm = \"never\" }] }\n",
             &ctx.paths,
         )
@@ -1408,7 +1409,7 @@ profile = "build"
         let (_dir, ctx) = context();
         write_config(
             &ctx,
-            "version = 2\n[profile.p]\n[server.a]\nknown_host = \"box\"\nprofile = \"p\"\n\
+            "version = 3\n[profile.p]\n[server.a]\nknown_host = \"box\"\nprofile = \"p\"\n\
              [server.b]\nknown_host = \"box\"\nprofile = \"p\"\n",
         );
         let mut report = Report::default();
@@ -1427,7 +1428,7 @@ profile = "build"
     #[test]
     fn uses_the_paths_of_the_running_daemon() {
         let (dir, ctx) = context();
-        write_config(&ctx, "version = 2\n");
+        write_config(&ctx, "version = 3\n");
         let config = Config::empty(&ctx.paths);
         let elsewhere = dir.path().join("elsewhere.log");
         std::fs::write(

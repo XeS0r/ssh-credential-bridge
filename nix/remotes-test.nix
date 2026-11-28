@@ -19,7 +19,7 @@ pkgs.runCommand "credential-bridge-remotes-test"
     state=$HOME/.local/state/credential-bridge
 
     cat > $HOME/.config/credential-bridge/config.toml <<EOF
-    version = 2
+    version = 3
 
     [source.helper]
     type = "helper"

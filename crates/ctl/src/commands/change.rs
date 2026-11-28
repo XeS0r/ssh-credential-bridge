@@ -377,7 +377,7 @@ mod tests {
     use crate::commands::test_support::{context, write_config};
     use crate::report::Status;
 
-    const TEXT: &str = "# mine\nversion = 2\n\n[profile.dev]   # dev boxes\nssh = { keys = \"all\" }\n";
+    const TEXT: &str = "# mine\nversion = 3\n\n[profile.dev]   # dev boxes\nssh = { keys = \"all\" }\n";
 
     fn add_profile(doc: &mut ConfigDocument) -> Result<(), EditError> {
         doc.add_profile("ci")
@@ -419,7 +419,7 @@ mod tests {
         let mut report = Report::default();
         apply(&ctx, true, &mut report, "x", add_profile).unwrap();
         assert!(report.text.starts_with("--- /dev/null\n"), "{}", report.text);
-        assert!(report.text.contains("+version = 2\n+\n+[profile.ci]\n"), "{}", report.text);
+        assert!(report.text.contains("+version = 3\n+\n+[profile.ci]\n"), "{}", report.text);
         assert!(!ctx.config_path.exists());
     }
 
@@ -507,7 +507,7 @@ mod tests {
         assert!(report.text.contains("credential-bridge-ctl server ssh-config"), "{}", report.text);
     }
 
-    const GIT: &str = "version = 2\n\n[source.github]\ntype = \"github\"\nauth = \"gh\"\n\n\
+    const GIT: &str = "version = 3\n\n[source.github]\ntype = \"github\"\nauth = \"gh\"\n\n\
                        [profile.build]\nssh = { keys = \"all\" }\n\n\
                        [[profile.build.git]]\nurl = \"https://github.com/*\"\nsource = \"github\"\n\n\
                        [profile.dev]\n";

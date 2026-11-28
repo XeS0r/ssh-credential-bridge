@@ -49,7 +49,7 @@ const GPGCONF_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Resolved {
     /// The configuration.
     pub config: Arc<Config>,
-    /// `[[agent.upstream]]` in configuration order (same indices); empty without
+    /// `[agent.NAME]` in configuration order (same indices); empty without
     /// `[agent]`.
     pub upstreams: Vec<UpstreamTarget>,
     /// The gpg-agent extra socket, if `[gpg]` is configured and resolvable.
@@ -244,8 +244,8 @@ impl Core {
     /// Errors: the load error; the old configuration stays active.
     ///
     /// Remembered approvals are forgotten only if what they were given under changed:
-    /// a profile (including `profile.unregistered`) or a server. Other changes (sources,
-    /// agents, `[gpg]`, `[daemon]`, `[vault]`) keep them.
+    /// a profile (including `profile.unregistered`), a server or a source. Other changes
+    /// (agents, `[gpg]`, `[daemon]`, `[vault]`) keep them.
     ///
     /// Blocking (reads the file, may run `gpgconf`, waits for a running reload); async
     /// callers use `spawn_blocking`. Reloads run one at a time. Socket paths, the audit
@@ -659,7 +659,7 @@ mod tests {
         let config_path = dir.path().join("config.toml");
         let write = |n: usize| {
             let text = format!(
-                "version = 2\n[daemon]\naudit_log = \"{}\"\n[source.s{n}]\ntype = \"helper\"\nhelper = \"h\"\n",
+                "version = 3\n[daemon]\naudit_log = \"{}\"\n[source.s{n}]\ntype = \"helper\"\nhelper = \"h\"\n",
                 dir.path().join("audit.log").display()
             );
             let temp = dir.path().join(format!("config.{n}.tmp"));
@@ -695,7 +695,7 @@ mod tests {
         let core = test_core(dir.path());
         let audit = dir.path().join("audit.log");
         let reload = |sources: &[(&str, &str)]| {
-            let mut text = format!("version = 2\n[daemon]\naudit_log = \"{}\"\n", audit.display());
+            let mut text = format!("version = 3\n[daemon]\naudit_log = \"{}\"\n", audit.display());
             for (name, body) in sources {
                 text.push_str(&format!("[source.{name}]\n{body}\n"));
             }
@@ -718,7 +718,7 @@ mod tests {
         assert_eq!(reload(&[("pat", pat_moved), ("lab", lab_host), ("app2", app_id)]), ["app", "lab"]);
         assert_eq!(reload(&[("helper", helper)]), ["app2", "lab", "pat"]);
         // A failed reload reports nothing and changes nothing.
-        std::fs::write(dir.path().join("config.toml"), "version = 2\n[source.x]\n").unwrap();
+        std::fs::write(dir.path().join("config.toml"), "version = 3\n[source.x]\n").unwrap();
         assert!(core.reload().is_err());
     }
 
@@ -749,7 +749,7 @@ mod tests {
             ));
         };
         let reload = |body: &str| {
-            let text = format!("version = 2\n[daemon]\naudit_log = \"{}\"\n{body}", audit.display());
+            let text = format!("version = 3\n[daemon]\naudit_log = \"{}\"\n{body}", audit.display());
             std::fs::write(dir.path().join("config.toml"), text).unwrap();
             core.reload().unwrap();
             core.approvals.is_approved(&key, Instant::now())

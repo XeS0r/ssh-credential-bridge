@@ -40,7 +40,7 @@ pub enum Command {
     Config(ConfigCommand),
     /// Print a shell completion script to stdout.
     Completions(CompletionsArgs),
-    /// Manage the upstream agents (`[agent]`, `[[agent.upstream]]`).
+    /// Manage the ssh agents behind the proxy (`[agent.NAME]`, `[agent-proxy]`).
     #[command(subcommand)]
     Agent(AgentCommand),
     /// Manage token sources (`[source.*]`).
@@ -62,7 +62,7 @@ pub enum Command {
     Gpg(GpgCommand),
     /// Run the daemon as a service (systemd user unit or launchd agent), see its logs,
     /// reload the configuration and change `[daemon]` paths.
-    #[command(subcommand, alias = "daemon")]
+    #[command(subcommand)]
     Service(ServiceCommand),
     /// Write man pages for credential-bridge-ctl and its subcommands into a directory.
     #[command(hide = true)]
@@ -525,8 +525,8 @@ pub enum ServiceCommand {
     Unit(UnitCommand),
     /// Make the running daemon re-read the configuration file (as `SIGHUP` does).
     ///
-    /// Unlock sessions and approvals stay (approvals are forgotten if profiles or servers
-    /// changed). `[daemon]` and `[vault]` settings take effect only when the daemon
+    /// Unlock sessions and approvals stay (approvals are forgotten if profiles, servers or
+    /// sources changed). `[daemon]` and `[vault]` settings take effect only when the daemon
     /// restarts. An invalid file is refused and the daemon keeps the configuration it had.
     Reload,
     /// Set `[daemon]` paths; they take effect when the daemon restarts.
@@ -578,11 +578,12 @@ pub struct DaemonSetArgs {
 /// `agent …`.
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
-    /// Add an upstream agent (`[[agent.upstream]]`) behind the proxy.
+    /// Add an ssh agent behind the proxy (`[agent.NAME]`); keys are offered in the order of
+    /// the file.
     Add(AgentAddArgs),
     /// List the upstream agents with socket, key count and status.
     List,
-    /// Change `agent.add_to` or the socket of an upstream.
+    /// Change `add_to` (`[agent-proxy]`) or the socket of an agent.
     Set(AgentSetArgs),
     /// Remove an upstream agent; refused while add_to or a profile names it.
     Remove(NameWriteArgs),
@@ -609,7 +610,7 @@ pub struct AgentAddArgs {
     /// The agent's socket: a path (`~/` allowed) or `gpgconf:<name>`, e.g.
     /// `gpgconf:agent-ssh-socket`.
     pub socket: String,
-    /// Also make it `agent.add_to`, where `ssh-add` through the proxy goes.
+    /// Also make it `add_to` (`[agent-proxy]`), where `ssh-add` through the proxy goes.
     #[arg(long)]
     pub add_to: bool,
     #[command(flatten)]
@@ -628,7 +629,7 @@ pub struct AgentSetArgs {
     /// The upstream that receives `ssh-add` through the proxy.
     #[arg(long, value_name = "NAME", conflicts_with = "no_add_to")]
     pub add_to: Option<String>,
-    /// Remove `agent.add_to`; `ssh-add` through the proxy then fails.
+    /// Remove `add_to`; `ssh-add` through the proxy then fails.
     #[arg(long)]
     pub no_add_to: bool,
     #[command(flatten)]
@@ -1564,24 +1565,6 @@ mod tests {
         }
     }
 
-    /// The commands that moved below an area are gone from the root.
-    #[test]
-    fn rejects_old_root_commands() {
-        for args in [
-            &["ssh-config"][..],
-            &["ssh-config", "--fallback", "/run/agent.sock"],
-            &["keys", "buildserver"],
-            &["token", "test", "buildserver", "https://github.com/my-org/app"],
-            &["unlock", "bitwarden"],
-            &["lock", "bitwarden"],
-            &["github-app", "create", "--key", "op://Dev/bridge-app/private-key"],
-            &["alive"],
-        ] {
-            let error = parse(args).expect_err(&format!("{args:?} should fail"));
-            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand, "{args:?}");
-        }
-    }
-
     /// `--create` makes a new App; the options of an existing App, `--token` and
     /// `--dry-run` do not go with it, and the options of the new App need it.
     #[test]
@@ -1742,14 +1725,7 @@ mod tests {
         assert!(parse(&["service", "alive"]).is_ok());
         let help = Cli::command().find_subcommand("service").unwrap().clone().render_help().to_string();
         assert!(!help.contains("alive"), "{help}");
-        // daemon is the name before 0.4.0: ssh configs run `daemon alive` in Match exec.
-        for args in [&["daemon", "alive"][..], &["daemon", "install"], &["daemon", "reload"]] {
-            let service = [&["service"][..], &args[1..]].concat();
-            assert_eq!(
-                format!("{:?}", parse(args).unwrap().command),
-                format!("{:?}", parse(&service).unwrap().command)
-            );
-        }
+        assert!(parse(&["daemon", "alive"]).is_err(), "no old name");
         let root = Cli::command().render_help().to_string();
         let listed = |name: &str| root.lines().any(|line| line.trim_start().starts_with(&format!("{name} ")));
         assert!(listed("service") && !listed("daemon"), "{root}");

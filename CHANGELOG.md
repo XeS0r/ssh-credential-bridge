@@ -65,21 +65,28 @@ The release workflow publishes the section of the tagged version as the release 
 ### Changed
 
 - `ctl server show` shows only how a server is registered, as a tree: its host keys,
-  where `ForwardAgent` (and with `[agent]` `IdentityAgent`) point for it (from
+  where `ForwardAgent` (and with agents configured `IdentityAgent`) point for it (from
   `ssh -G`), and whether ctl manages its git config, each problem next to what it
   concerns. `check` and `server add` name `ForwardAgent yes` or another agent, which
   hand a server every key past its profile. What it may use is `ctl access SERVER`.
   `ctl profile show` shows a profile as `access` does.
-- `ctl daemon alive` is no longer listed in the help; it still works.
 - A reload that changes a source now forgets remembered approvals too, as one that
   changes a profile or a server does.
 - The gpg filter refuses `SIGKEY` and `SETKEY` with anything but exactly one keygrip,
   for every profile: gpg-agent would take the first word and select a key the bridge
   cannot name. gpg itself always sends the keygrip alone.
+- The configuration is `version = 3`: `[agent-proxy]` holds `add_to`, and each agent
+  behind the proxy is its own table `[agent.NAME]` with its `socket`, like sources,
+  profiles and servers; their keys are offered in the order of the file. A file of
+  version 2 is refused and not migrated: write `[agent]` with `add_to` as
+  `[agent-proxy]`, each `[[agent.upstream]]` as `[agent.NAME]` with its socket, and
+  `version = 3`, or start over with `ctl init --force`. The error says so, and
+  `install.sh` shows it when it updates instead of restarting the service into it.
 - `ctl daemon` is now `ctl service`: `service install|uninstall|start|stop|status|logs`,
-  `service reload` and `service set`. `ctl daemon …` still works, so ssh configs with
-  `Match exec "credential-bridge-ctl daemon alive"` need no change; new snippets use
-  `service alive`.
+  `service reload` and `service set`. ssh configs with
+  `Match exec "credential-bridge-ctl daemon alive"` need `service alive` instead
+  (`ctl server ssh-config` prints the new snippet; `ctl check` names such a line in
+  `~/.ssh/config`).
 - `ctl init` first asks whether to detect what runs on the machine, then shows the finds
   as a tree per area (ssh agents, gpg, GitHub) and asks about each, shows a summary and
   asks before writing; the next steps name `service install` while the daemon does not
@@ -99,6 +106,10 @@ The release workflow publishes the section of the tagged version as the release 
   `ctl profile add NAME KEY=VALUE…`: every setting has its own command now
   (`profile key`, `profile gpg`, `profile hops`, `profile signing`); `ctl config edit`
   changes several at once.
+- What remained for older versions: the check for a 0.1 installation in the installers
+  and the warning about a 0.1 service in `ctl check` and `service install`, the message
+  for a 0.1 configuration (a file without `version` is refused as any other version),
+  and the message for `[profile.default]` (now an ordinary profile name).
 
 ## [0.2.0] - 2026-11-23
 

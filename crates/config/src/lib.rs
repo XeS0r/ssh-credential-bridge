@@ -1,4 +1,4 @@
-//! Configuration of credential-bridge, schema version 2 (`docs/architecture.md`, section
+//! Configuration of credential-bridge, schema version 3 (`docs/architecture.md`, section
 //! "Configuration").
 //!
 //! Five terms, from the outside in: a [`Server`] has a [`Profile`]; the profile says what
@@ -7,8 +7,7 @@
 //!
 //! [`Config::load`] parses **and validates**: a [`Config`] value always satisfies the
 //! invariants documented on its types (references resolve, patterns parse, owner scope
-//! only for `owner/*` patterns, permissions within `max_permissions`). A configuration
-//! file from 0.1 is rejected with [`ConfigError::Legacy`].
+//! only for `owner/*` patterns, permissions within `max_permissions`).
 //!
 //! ctl edits the file through [`edit::ConfigDocument`], which preserves comments and
 //! formatting.
@@ -39,8 +38,9 @@ pub use pattern::{GitTarget, PatternError, UrlPattern};
 pub use secret_ref::{SecretRef, SecretRefError, VaultKind};
 pub use validate::{valid_gpgconf_socket, valid_name, valid_source_name};
 
-/// The schema version this crate reads (`version = 2`).
-pub const CONFIG_VERSION: u32 = 2;
+/// The schema version this crate reads and writes (`version = 3`). Another version is
+/// refused; there is no migration.
+pub const CONFIG_VERSION: u32 = 3;
 
 /// Name of the built-in profile for recognised hosts without a `[server.*]` entry.
 pub const UNREGISTERED_PROFILE: &str = "unregistered";

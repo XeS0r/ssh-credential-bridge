@@ -925,27 +925,22 @@ impl ConfigDocument {
             .unwrap_or_default()
     }
 
-    /// The `[[agent.upstream]]` names, in file order.
+    /// The agent names (`[agent.NAME]`), in file order.
     pub fn upstream_names(&self) -> Vec<String> {
-        let Some(item) = self.table_like(&["agent"]).and_then(|agent| agent.get("upstream")) else {
-            return Vec::new();
-        };
-        match item {
-            Item::ArrayOfTables(array) => {
-                array.iter().filter_map(|table| string_in(table, "name").map(str::to_owned)).collect()
-            }
-            Item::Value(Value::Array(array)) => array
-                .iter()
-                .filter_map(|value| value.as_inline_table().and_then(|t| t.get("name")?.as_str()))
-                .map(str::to_owned)
-                .collect(),
-            _ => Vec::new(),
-        }
+        self.table_like(&["agent"])
+            .map(|agent| {
+                agent
+                    .iter()
+                    .filter(|(_, item)| item.is_table_like())
+                    .map(|(name, _)| name.to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    /// `agent.add_to`, if written.
+    /// `add_to` in `[agent-proxy]`, if written.
     fn add_to(&self) -> Option<String> {
-        self.table_like(&["agent"]).and_then(|agent| string_in(agent, "add_to")).map(str::to_owned)
+        self.table_like(&["agent-proxy"]).and_then(|table| string_in(table, "add_to")).map(str::to_owned)
     }
 
     /// Profiles whose `ssh.keys` list names `upstream`.
@@ -1003,54 +998,41 @@ impl ConfigDocument {
         self.table_like(&[section]).is_some_and(|table| table.contains_key(name))
     }
 
-    // ── [agent] ────────────────────────────────────────────────────────────────────
+    // ── [agent-proxy], [agent.NAME] ─────────────────────────────────────────────────
 
-    /// Appends `[[agent.upstream]]` with `name` and `socket` (a path or
-    /// `gpgconf:<name>`), creating `[agent]` if needed.
+    /// Adds `[agent.NAME]` with `socket` (a path or `gpgconf:<name>`), after the agents
+    /// there are: the order of the file is the order keys are offered in.
     pub fn add_upstream(&mut self, name: &str, socket: &str) -> Result<(), EditError> {
         if self.upstream_names().iter().any(|known| known == name) {
-            return Err(EditError::Exists { table: format!("[[agent.upstream]] {name:?}") });
+            return Err(EditError::Exists { table: format!("agent.{name}") });
         }
-        let existed = self.table_like(&["agent"]).is_some();
         let agent = self.ensure_table(&["agent"])?;
-        if !existed {
-            // Only [[agent.upstream]] below: no [agent] header of its own.
-            agent.set_implicit(true);
-        }
-        let item = agent.entry("upstream").or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()));
-        let upstreams = item.as_array_of_tables_mut().ok_or_else(|| unsupported("agent.upstream"))?;
+        // Only [agent.NAME] tables below: no [agent] header of its own.
+        agent.set_implicit(true);
         let mut table = Table::new();
-        table.insert("name", toml_edit::value(name));
         table.insert("socket", toml_edit::value(socket));
-        upstreams.push(table);
+        agent.insert(name, Item::Table(table));
         Ok(())
     }
 
-    /// Changes the socket of `[[agent.upstream]]` `name`.
+    /// Changes the socket of `[agent.NAME]`.
     pub fn set_upstream_socket(&mut self, name: &str, socket: &str) -> Result<(), EditError> {
-        let table = self.upstream_mut(name)?;
+        let table = self
+            .table_like_mut(&["agent", name])
+            .ok_or_else(|| EditError::NotFound { table: format!("agent.{name}") })?;
         set_value(table, "socket", socket.into());
         Ok(())
     }
 
-    fn upstream_mut(&mut self, name: &str) -> Result<&mut Table, EditError> {
-        let not_found = || EditError::NotFound { table: format!("[[agent.upstream]] {name:?}") };
-        let item = self
-            .table_like_mut(&["agent"])
-            .and_then(|agent| agent.get_mut("upstream"))
-            .ok_or_else(not_found)?;
-        let upstreams = item.as_array_of_tables_mut().ok_or_else(|| unsupported("agent.upstream"))?;
-        upstreams.iter_mut().find(|table| string_in(*table, "name") == Some(name)).ok_or_else(not_found)
-    }
-
-    /// Removes `[[agent.upstream]]` `name`. Refused while `agent.add_to` or a profile's
-    /// `ssh.keys` names it.
+    /// Removes `[agent.NAME]`. Refused while `add_to` or a profile's `ssh.keys` names it.
     pub fn remove_upstream(&mut self, name: &str) -> Result<(), EditError> {
-        self.upstream_mut(name)?;
+        if !self.upstream_names().iter().any(|known| known == name) {
+            return Err(EditError::NotFound { table: format!("agent.{name}") });
+        }
         let mut users = Vec::new();
         let mut fixes = Vec::new();
         if self.add_to().as_deref() == Some(name) {
-            users.push("agent.add_to".to_owned());
+            users.push("agent-proxy.add_to".to_owned());
             fixes.push("credential-bridge-ctl agent set --add-to OTHER (or --no-add-to)".to_owned());
         }
         for profile in self.profiles_showing(name) {
@@ -1062,17 +1044,10 @@ impl ConfigDocument {
             ));
         }
         if !users.is_empty() {
-            return Err(EditError::InUse { item: format!("upstream {name:?}"), users, fixes });
+            return Err(EditError::InUse { item: format!("agent {name:?}"), users, fixes });
         }
-        let Some(Item::ArrayOfTables(upstreams)) =
-            self.table_like_mut(&["agent"]).and_then(|agent| agent.get_mut("upstream"))
-        else {
-            return Err(unsupported("agent.upstream"));
-        };
-        upstreams.retain(|table| string_in(table, "name") != Some(name));
-        let empty = upstreams.is_empty();
-        if empty && let Some(agent) = self.table_like_mut(&["agent"]) {
-            agent.remove("upstream");
+        if let Some(agent) = self.table_like_mut(&["agent"]) {
+            agent.remove(name);
             if agent.is_empty() {
                 self.doc.remove("agent");
             }
@@ -1080,22 +1055,22 @@ impl ConfigDocument {
         Ok(())
     }
 
-    /// Sets `agent.add_to` to `name` (an existing upstream), or removes it with `None`.
+    /// Sets `add_to` in `[agent-proxy]` to `name` (an existing agent), or removes it with
+    /// `None`.
     pub fn set_add_to(&mut self, name: Option<&str>) -> Result<(), EditError> {
         match name {
             Some(name) => {
                 if !self.upstream_names().iter().any(|known| known == name) {
-                    return Err(EditError::NotFound { table: format!("[[agent.upstream]] {name:?}") });
+                    return Err(EditError::NotFound { table: format!("agent.{name}") });
                 }
-                let agent = self.ensure_table(&["agent"])?;
-                agent.set_implicit(false);
-                set_value(agent, "add_to", name.into());
+                let proxy = self.ensure_table(&["agent-proxy"])?;
+                set_value(proxy, "add_to", name.into());
             }
             None => {
-                if let Some(agent) = self.table_like_mut(&["agent"]) {
-                    agent.remove("add_to");
-                    if agent.is_empty() {
-                        self.doc.remove("agent");
+                if let Some(proxy) = self.table_like_mut(&["agent-proxy"]) {
+                    proxy.remove("add_to");
+                    if proxy.is_empty() {
+                        self.doc.remove("agent-proxy");
                     }
                 }
             }

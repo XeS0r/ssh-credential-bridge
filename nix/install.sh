@@ -35,47 +35,6 @@ esac
 
 programs="credential-bridge-ctl credential-bridged"
 
-# credential-bridge 0.1 must be removed with its own programs before 0.2 is installed
-# over it (CHANGELOG.md, 0.2.0). Found by its service, its manifest or a
-# credential-bridge-ctl of version 0.1. $1: the bin directory, $2: the
-# manifest of a release package installation.
-refuse_v01() {
-  found=
-  for unit in "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/credential-bridged.service" \
-    "$HOME/.config/systemd/user/credential-bridged.service" \
-    "$HOME/Library/LaunchAgents/local.credential-bridge.daemon.plist"; do
-    if [ -e "$unit" ]; then
-      found="its service $unit"
-      break
-    fi
-  done
-  if [ -z "$found" ] && [ -f "$2" ] && grep -qx 'bin/git-credential-bridge' "$2"; then
-    found="its files, listed in $2"
-  fi
-  if [ -z "$found" ] && [ -x "$1/credential-bridge-ctl" ]; then
-    # 0.1 prints "credential-bridge-ctl 0.1.x" and has a remote command; a ctl that
-    # does not run at all is not taken for 0.1.
-    case "$("$1/credential-bridge-ctl" --version 2>/dev/null)" in
-      "credential-bridge-ctl 0.1."*) found="its $1/credential-bridge-ctl" ;;
-    esac
-    if [ -z "$found" ] && "$1/credential-bridge-ctl" remote --help >/dev/null 2>&1; then
-      found="its $1/credential-bridge-ctl"
-    fi
-  fi
-  [ -z "$found" ] && return 0
-  cat >&2 <<EOF
-credential-bridge 0.1 is installed ($found); nothing was installed.
-Remove it first, with its programs still installed (CHANGELOG.md, 0.2.0):
-  credential-bridge-ctl remote uninstall NAME   # for every remote
-  credential-bridge-ctl service uninstall
-then remove the RemoteForward lines from ~/.ssh/config and run this again.
-Without the 0.1 programs, stop its service by hand and delete its unit file or plist:
-  systemctl --user disable --now credential-bridged.service        # Linux
-  launchctl bootout gui/\$(id -u)/local.credential-bridge.daemon    # macOS
-EOF
-  exit 1
-}
-
 # Links $2 -> $1, but never replaces a file that is not a symlink.
 link() {
   if [ -e "$2" ] && [ ! -L "$2" ]; then
@@ -96,7 +55,6 @@ unlink_ours() {
 }
 
 do_install() {
-  refuse_v01 "$bin_dir" "$prefix/share/credential-bridge/installed-files"
   mkdir -p "$(dirname "$root")"
   # Registers $root as an indirect GC root pointing at the package.
   nix-store --realise "$package" --add-root "$root" >/dev/null
@@ -112,7 +70,13 @@ do_install() {
 
   echo "installed $(basename "$package") into $prefix"
 
-  if [ -e "$service_definition" ]; then
+  config=$("$bin_dir/credential-bridge-ctl" config path 2>/dev/null || true)
+  if [ -n "$config" ] && [ -e "$config" ] && ! problem=$("$bin_dir/credential-bridge-ctl" config check 2>&1); then
+    # A configuration this version no longer reads (an older format) stops the daemon.
+    echo "warning: the configuration does not load with this version; fix it, then run"
+    echo "  credential-bridge-ctl service install:"
+    printf '%s\n' "$problem" | sed 's/^/    /'
+  elif [ -e "$service_definition" ]; then
     # Points the unit at the new credential-bridged and restarts the daemon.
     "$bin_dir/credential-bridge-ctl" service install
   else
@@ -128,9 +92,7 @@ do_install() {
 
 do_uninstall() {
   if [ -e "$service_definition" ] && [ -x "$bin_dir/credential-bridge-ctl" ]; then
-    # daemon, not service: the installed ctl may be older than 0.4.0, which knows only
-    # daemon; newer ones take both.
-    "$bin_dir/credential-bridge-ctl" daemon uninstall
+    "$bin_dir/credential-bridge-ctl" service uninstall
   fi
   for program in $programs; do
     unlink_ours "$bin_dir/$program"

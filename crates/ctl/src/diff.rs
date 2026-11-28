@@ -194,8 +194,9 @@ mod tests {
     /// Applying the diff's lines in order gives back both texts.
     #[test]
     fn script_reproduces_both_texts() {
-        let old = "version = 2\n\n[agent]\nadd_to = \"a\"\n\n[profile.x]\nssh = 1\n# c\n";
-        let new = "version = 2\n# top\n[agent]\nadd_to = \"b\"\n\n[profile.y]\nssh = 1\n# c\n[server.s]\n";
+        let old = "version = 3\n\n[agent-proxy]\nadd_to = \"a\"\n\n[profile.x]\nssh = 1\n# c\n";
+        let new =
+            "version = 3\n# top\n[agent-proxy]\nadd_to = \"b\"\n\n[profile.y]\nssh = 1\n# c\n[server.s]\n";
         let a: Vec<&str> = old.split_inclusive('\n').collect();
         let b: Vec<&str> = new.split_inclusive('\n').collect();
         let ops = script(&a, &b);

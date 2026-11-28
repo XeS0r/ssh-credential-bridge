@@ -69,7 +69,7 @@ pub enum Request {
 /// One upstream agent in [`DaemonStatus`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpstreamStatus {
-    /// `[[agent.upstream]]` name.
+    /// `[agent.NAME]` name.
     pub name: String,
     /// The resolved socket path.
     pub socket: String,

@@ -40,49 +40,6 @@ pkgs.runCommand "credential-bridge-release-test"
       esac
     done
 
-    echo "== install.sh refuses to install over 0.1, before copying anything"
-    refused() {
-      if msg=$("$@" 2>&1); then echo "installed over 0.1: $msg" >&2; exit 1; fi
-      echo "$msg"
-      expect "credential-bridge 0.1 is installed" "$msg"
-      expect "credential-bridge-ctl service uninstall" "$msg"
-      expect "systemctl --user disable --now credential-bridged.service" "$msg"
-      test ! -e $TMPDIR/v01/bin/credential-bridged
-      test ! -e $TMPDIR/v01/share/credential-bridge/helpers
-    }
-    unit=$HOME/.config/systemd/user/credential-bridged.service
-    mkdir -p $(dirname $unit) $TMPDIR/v01
-    touch $unit
-    refused sh $pkg/install.sh --prefix $TMPDIR/v01
-    expect "its service $unit" "$msg"
-    # nix/install.sh (nix run .#install) checks the same before touching the store.
-    msg=$(action=install package=/nonexistent PREFIX=$TMPDIR/v01 bash ${./install.sh} 2>&1) && exit 1
-    expect "credential-bridge 0.1 is installed (its service $unit)" "$msg"
-    rm $unit
-    mkdir -p $TMPDIR/v01/share/credential-bridge
-    printf 'bin/credential-bridge-ctl\nbin/git-credential-bridge\n' > $TMPDIR/v01/share/credential-bridge/installed-files
-    refused sh $pkg/install.sh --prefix $TMPDIR/v01
-    expect "its files, listed in" "$msg"
-    rm $TMPDIR/v01/share/credential-bridge/installed-files
-    mkdir -p $TMPDIR/v01/bin
-    fake_ctl() { printf '#!/bin/sh\n%s\nexit 2\n' "$1" > $TMPDIR/v01/bin/credential-bridge-ctl; chmod 755 $TMPDIR/v01/bin/credential-bridge-ctl; }
-    # 0.1 by its version, and by its remote command.
-    for script in '[ "$1" = --version ] && echo "credential-bridge-ctl 0.1.0" && exit 0' '[ "$1" = remote ] && exit 0'; do
-      fake_ctl "$script"
-      refused sh $pkg/install.sh --prefix $TMPDIR/v01
-      expect "its $TMPDIR/v01/bin/credential-bridge-ctl" "$msg"
-      msg=$(action=install package=/nonexistent PREFIX=$TMPDIR/v01 bash ${./install.sh} 2>&1) && exit 1
-      expect "its $TMPDIR/v01/bin/credential-bridge-ctl" "$msg"
-    done
-    # A ctl that does not run (here: fails for everything) is not taken for 0.1.
-    fake_ctl 'exit 1'
-    # -e as in the installer app: it stops at the missing package, after the 0.1 check.
-    msg=$(action=install package=/nonexistent PREFIX=$TMPDIR/v01 bash -e ${./install.sh} 2>&1) && exit 1
-    case "$msg" in *"0.1 is installed"*) echo "a broken ctl taken for 0.1: $msg" >&2; exit 1 ;; esac
-    res=$(sh $pkg/install.sh --prefix $TMPDIR/v01)
-    expect "✓ installed credential-bridge" "$res"
-    sh $pkg/install.sh --prefix $TMPDIR/v01 --uninstall > /dev/null
-
     echo "== install.sh"
     res=$(PATH=/usr/bin:/bin:$PATH sh $pkg/install.sh --prefix $TMPDIR/p)
     echo "$res"
@@ -104,6 +61,15 @@ pkgs.runCommand "credential-bridge-release-test"
     expect "✓ updated credential-bridge" "$res"
     test ! -e $TMPDIR/p/$old
     if grep -q retired $TMPDIR/p/share/credential-bridge/installed-files; then echo "manifest still lists it" >&2; exit 1; fi
+
+    echo "== update with a configuration this version does not read"
+    mkdir -p $TMPDIR/home/.config/credential-bridge
+    printf 'version = 2\n' > $TMPDIR/home/.config/credential-bridge/config.toml
+    res=$(env -u XDG_CONFIG_HOME HOME=$TMPDIR/home sh $pkg/install.sh --prefix $TMPDIR/p)
+    echo "$res"
+    expect "⚠ the configuration does not load with this version" "$res"
+    expect "unsupported configuration version 2" "$res"
+    expect "init --force" "$res"
 
     echo "== uninstall"
     res=$(sh $pkg/install.sh --prefix $TMPDIR/p --uninstall)

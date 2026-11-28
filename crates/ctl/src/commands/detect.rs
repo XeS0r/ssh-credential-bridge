@@ -836,8 +836,7 @@ pub(crate) fn detect_with(
         report.push(Line::ok("detect", "nothing new to add"));
         return Ok(());
     }
-    let mut added: Vec<String> =
-        found.agents.iter().map(|agent| format!("[[agent.upstream]] {}", agent.name)).collect();
+    let mut added: Vec<String> = found.agents.iter().map(|agent| format!("[agent.{}]", agent.name)).collect();
     added.extend(found.add_to.iter().map(|add_to| format!("add_to = {add_to}")));
     added.extend(found.github.iter().map(|source| format!("[source.{}]", source.name)));
     apply(ctx, args.write.dry_run, report, &format!("{} added", added.join(", ")), |doc| {
@@ -1210,12 +1209,7 @@ mod tests {
     fn add_to_for_configured_agents() {
         let (_dir, ctx) = context();
         let home = ctx.paths.home.display();
-        write_config(
-            &ctx,
-            &format!(
-                "version = 2\n[[agent.upstream]]\nname = \"main\"\nsocket = \"{home}/agents/ssh.sock\"\n"
-            ),
-        );
+        write_config(&ctx, &format!("version = 3\n[agent.main]\nsocket = \"{home}/agents/ssh.sock\"\n"));
         let env = full(&ctx.paths);
         let args = DetectArgs { yes: true, write: crate::cli::WriteArgs { dry_run: false } };
         detect_with(&ctx, Areas::AGENTS, &args, &env, None, &mut Report::default()).unwrap();
@@ -1226,8 +1220,8 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[[agent.upstream]]\nname = \"main\"\nsocket = \"{home}/agents/ssh.sock\"\n\
-                 [[agent.upstream]]\nname = \"op\"\nsocket = \"{home}/.1password/agent.sock\"\n"
+                "version = 3\n[agent.main]\nsocket = \"{home}/agents/ssh.sock\"\n\
+                 [agent.op]\nsocket = \"{home}/.1password/agent.sock\"\n"
             ),
         );
         let mut env = full(&ctx.paths);
@@ -1258,7 +1252,7 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[agent]\nadd_to = \"main\"\n[[agent.upstream]]\nname = \"main\"\n\
+                "version = 3\n[agent-proxy]\nadd_to = \"main\"\n[agent.main]\n\
                  socket = \"{home}/agents/ssh.sock\"\n\
                  [source.mine]\ntype = \"github\"\nauth = \"gh\"\nuser = \"XeS0r\"\n"
             ),

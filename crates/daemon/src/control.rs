@@ -550,7 +550,7 @@ mod tests {
     #[tokio::test]
     async fn source_test_reports_outcomes_only() {
         let dir = tempfile::tempdir().unwrap();
-        let text = "version = 2\n[source.ci]\ntype = \"gitlab\"\nhost = \"gl.example.org\"\n\
+        let text = "version = 3\n[source.ci]\ntype = \"gitlab\"\nhost = \"gl.example.org\"\n\
                     token = \"cmd:printf secret\"\n[source.mgr]\ntype = \"helper\"\nhelper = \"manager\"\n";
         let vars = PathVars { home: Some(dir.path().as_os_str().to_owned()), ..PathVars::default() };
         let paths = Paths::from_vars(&vars, TargetOs::current()).unwrap();

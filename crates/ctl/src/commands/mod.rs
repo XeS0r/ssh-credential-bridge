@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn invalid_config_lists_problems() {
         let (_dir, ctx) = test_support::context();
-        test_support::write_config(&ctx, "version = 2\n[server.a]\nhost_keys = []\nprofile = \"nope\"\n");
+        test_support::write_config(&ctx, "version = 3\n[server.a]\nhost_keys = []\nprofile = \"nope\"\n");
         let message = format!("{:#}", load_config(&ctx).unwrap_err());
         assert!(message.contains("problem"), "{message}");
     }

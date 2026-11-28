@@ -132,17 +132,21 @@ fn show_text(ctx: &Context, config: &Config, doc: &ConfigDocument) -> String {
     w.line(&["daemon"], "audit_log", quoted(&daemon.audit_log.display().to_string()));
 
     match &config.agent {
-        None => w.text("\n# No [agent]: the proxy shows no keys and only hands out tokens.\n"),
+        None => w.text("\n# No [agent.NAME]: the proxy shows no keys and only hands out tokens.\n"),
         Some(agent) => {
-            w.text("\n[agent]\n");
+            w.text("\n[agent-proxy]\n");
             match &agent.add_to {
-                Some(add_to) => w.line(&["agent"], "add_to", quoted(add_to)),
+                Some(add_to) => w.line(&["agent-proxy"], "add_to", quoted(add_to)),
                 None => w.text("# no add_to: ssh-add through the proxy fails\n"),
             }
-            for upstream in &agent.upstreams {
+            if !agent.upstreams.is_empty() {
+                w.text("\n# The agents behind the proxy, in the order their keys are offered.\n");
+            }
+            for (index, upstream) in agent.upstreams.iter().enumerate() {
                 w.text(&format!(
-                    "\n[[agent.upstream]]\nname = {}\nsocket = {}\n",
-                    quoted(&upstream.name),
+                    "{}[agent.{}]\nsocket = {}\n",
+                    if index == 0 { "" } else { "\n" },
+                    key(&upstream.name),
                     socket(&upstream.socket)
                 ));
             }
@@ -490,17 +494,15 @@ mod tests {
     use crate::commands::test_support::{context, test_key, write_config};
 
     const FULL: &str = r#"# mine
-version = 2
+version = 3
 
-[agent]
+[agent-proxy]
 add_to = "fido"
 
-[[agent.upstream]]
-name   = "fido"
+[agent.fido]
 socket = "~/.ssh/agent.sock"
 
-[[agent.upstream]]
-name   = "yubikey"
+[agent.yubikey]
 socket = "gpgconf:agent-ssh-socket"
 
 [gpg]
@@ -607,7 +609,7 @@ ssh = { keys = ["fido"] }
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n\
+                "version = 3\n[agent.fido]\nsocket = \"/fido.sock\"\n\
                  [profile.p]\nssh = {{ keys = [\"fido\", \"{}\", \"{} me@laptop\"] }}\n",
                 fingerprint(1),
                 test_key(2)
@@ -630,7 +632,7 @@ ssh = { keys = ["fido"] }
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n[gpg]\n\
+                "version = 3\n[agent.fido]\nsocket = \"/fido.sock\"\n[gpg]\n\
                  [source.gh]\ntype = \"github\"\nauth = \"gh\"\nconfirm = {{ for = \"8h\", remember = \"owner\" }}\n\
                  [profile.p]\nssh = {{ keys = [{{ upstream = \"fido\", confirm = \"1h\" }}, \"{fingerprint}\"] }}\n\
                  gpg = {{ allow = [\"sign\", \"decrypt\"], confirm = {{ decrypt = \"always\" }} }}\n\
@@ -662,7 +664,7 @@ ssh = { keys = ["fido"] }
         let mut report = Report::default();
         let _ = config(&ctx, &ConfigCommand::Show, &mut report).unwrap();
         assert!(report.text.contains("(the file does not exist)"));
-        assert!(report.text.contains("# No [agent]"));
+        assert!(report.text.contains("# No [agent.NAME]"));
         assert!(report.text.contains("[profile.unregistered]\nssh.keys = []"), "{}", report.text);
         assert_eq!(Config::parse(&report.text, &ctx.paths).unwrap(), Config::empty(&ctx.paths));
     }
@@ -673,7 +675,7 @@ ssh = { keys = ["fido"] }
         let mut report = Report::default();
         let _ = config(&ctx, &ConfigCommand::Path, &mut report).unwrap();
         assert_eq!(report.text, format!("{}\n", ctx.config_path.display()));
-        write_config(&ctx, "version = 2\n[server.a]\nhost_keys = []\nprofile = \"nope\"\n");
+        write_config(&ctx, "version = 3\n[server.a]\nhost_keys = []\nprofile = \"nope\"\n");
         let mut report = Report::default();
         assert_eq!(config(&ctx, &ConfigCommand::Check, &mut report).unwrap(), ExitCode::FAILURE);
         assert!(report.text.contains("✗ config"), "{}", report.text);
@@ -711,13 +713,13 @@ ssh = { keys = ["fido"] }
     #[test]
     fn edit_saves_a_valid_result() {
         let (dir, ctx) = context();
-        write_config(&ctx, "# mine\nversion = 2\n");
-        let editor = fake_editor(dir.path(), &["# mine\nversion = 2\n\n[profile.dev]\n"]);
+        write_config(&ctx, "# mine\nversion = 3\n");
+        let editor = fake_editor(dir.path(), &["# mine\nversion = 3\n\n[profile.dev]\n"]);
         let mut report = Report::default();
         config_edit(&ctx, &editor, &mut |_| panic!("no question expected"), &mut report).unwrap();
         assert_eq!(
             std::fs::read_to_string(&ctx.config_path).unwrap(),
-            "# mine\nversion = 2\n\n[profile.dev]\n"
+            "# mine\nversion = 3\n\n[profile.dev]\n"
         );
         assert!(report.text.contains("✓ config               edited in"), "{}", report.text);
         assert!(leftovers(&ctx).is_empty());
@@ -726,9 +728,9 @@ ssh = { keys = ["fido"] }
     #[test]
     fn edit_asks_again_on_errors_and_can_abort() {
         let (dir, ctx) = context();
-        write_config(&ctx, "version = 2\n");
-        let bad = "version = 2\n[server.x]\nhost_keys = []\nprofile = \"nope\"\n";
-        let editor = fake_editor(dir.path(), &[bad, "version = 2\n[profile.ok]\n"]);
+        write_config(&ctx, "version = 3\n");
+        let bad = "version = 3\n[server.x]\nhost_keys = []\nprofile = \"nope\"\n";
+        let editor = fake_editor(dir.path(), &[bad, "version = 3\n[profile.ok]\n"]);
         let mut questions = 0;
         let mut report = Report::default();
         config_edit(
@@ -743,7 +745,7 @@ ssh = { keys = ["fido"] }
         .unwrap();
         assert_eq!(questions, 1);
         assert!(report.text.contains("would become invalid"), "{}", report.text);
-        assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "version = 2\n[profile.ok]\n");
+        assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "version = 3\n[profile.ok]\n");
 
         // Abort, and end of input (Ctrl-D) as an answer, keep the edited copy.
         let eof = || Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no answer"));
@@ -753,7 +755,7 @@ ssh = { keys = ["fido"] }
             std::fs::remove_file(format!("{editor}.count")).ok();
             let error = config_edit(&ctx, &editor, ask, &mut Report::default()).unwrap_err();
             assert!(error.to_string().starts_with("aborted"), "{error}");
-            assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "version = 2\n[profile.ok]\n");
+            assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "version = 3\n[profile.ok]\n");
             let kept = leftovers(&ctx);
             assert_eq!(kept.len(), 1, "{kept:?}");
             let copy = ctx.config_path.parent().unwrap().join(&kept[0]);
@@ -773,13 +775,13 @@ ssh = { keys = ["fido"] }
         use std::os::unix::fs::PermissionsExt as _;
 
         let (dir, ctx) = context();
-        write_config(&ctx, "version = 2\n");
+        write_config(&ctx, "version = 3\n");
         std::fs::set_permissions(&ctx.config_path, std::fs::Permissions::from_mode(0o444)).unwrap();
         // As root, permissions do not stop writing: nothing to test.
         if std::fs::OpenOptions::new().write(true).open(&ctx.config_path).is_ok() {
             return;
         }
-        let editor = fake_editor(dir.path(), &["version = 2\n[profile.ok]\n"]);
+        let editor = fake_editor(dir.path(), &["version = 3\n[profile.ok]\n"]);
         let error =
             config_edit(&ctx, &editor, &mut |_| panic!("no question expected"), &mut Report::default())
                 .unwrap_err();
@@ -788,12 +790,12 @@ ssh = { keys = ["fido"] }
         let kept = leftovers(&ctx);
         assert_eq!(kept.len(), 1, "{kept:?}");
         let copy = ctx.config_path.parent().unwrap().join(&kept[0]);
-        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "version = 2\n[profile.ok]\n");
-        assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "version = 2\n");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "version = 3\n[profile.ok]\n");
+        assert_eq!(std::fs::read_to_string(&ctx.config_path).unwrap(), "version = 3\n");
 
         // A failing editor keeps changed text too, and drops an unchanged copy.
         std::fs::remove_file(&copy).unwrap();
-        let editor = fake_editor(dir.path(), &["version = 2\n[profile.x]\n"]);
+        let editor = fake_editor(dir.path(), &["version = 3\n[profile.x]\n"]);
         std::fs::remove_file(format!("{editor}.count")).ok();
         let failing = format!("{editor} \"$1\"; false");
         let error = config_edit(&ctx, &failing, &mut |_| panic!(), &mut Report::default()).unwrap_err();

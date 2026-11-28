@@ -110,7 +110,7 @@ fn keys_text(server: Option<&str>, keys: &[KeyInfo]) -> String {
         return format!("{who} sees no keys\n");
     }
     let width = keys.iter().map(|key| key.upstream.len()).max().unwrap_or(0).max(8);
-    let mut out = format!("{:<width$}  KEY\n", "UPSTREAM");
+    let mut out = format!("{:<width$}  KEY\n", "AGENT");
     for key in keys {
         let mut line = format!("{:<width$}  {}", printable(&key.upstream), printable(&key.fingerprint));
         if !key.comment.is_empty() {
@@ -239,7 +239,7 @@ mod tests {
         let config = dir.path().join("config.toml");
         std::fs::write(
             &config,
-            format!("version = 2\n[daemon]\nsocket = \"{}\"\n[profile.x]\nunknown = 1\n", socket.display()),
+            format!("version = 3\n[daemon]\nsocket = \"{}\"\n[profile.x]\nunknown = 1\n", socket.display()),
         )
         .unwrap();
         assert_eq!(alive_at(&config, &paths), ExitCode::FAILURE, "nothing listens yet");
@@ -263,7 +263,7 @@ mod tests {
         ];
         assert_eq!(
             keys_text(Some("buildserver"), &keys),
-            "UPSTREAM   KEY\nyubikey    ssh-ed25519 SHA256:abc  card\n1password  ssh-rsa SHA256:def\n"
+            "AGENT      KEY\nyubikey    ssh-ed25519 SHA256:abc  card\n1password  ssh-rsa SHA256:def\n"
         );
         assert_eq!(keys_text(None, &[]), "agent.sock sees no keys\n");
     }
@@ -352,7 +352,7 @@ mod tests {
         crate::commands::test_support::write_config(
             &ctx,
             &format!(
-                "version = 2\n[daemon]\ncontrol_socket = \"{}\"\naudit_log = \"~/elsewhere.log\"\n\
+                "version = 3\n[daemon]\ncontrol_socket = \"{}\"\naudit_log = \"~/elsewhere.log\"\n\
                  [profile.dev]\nssh = {{ keys = [\"fido\"] }}\n",
                 socket.display()
             ),
@@ -390,7 +390,7 @@ mod tests {
         let (_dir, ctx) = crate::commands::test_support::context();
         crate::commands::test_support::write_config(
             &ctx,
-            "version = 2\n[vault.keepassxc]\ndatabase = \"~/db.kdbx\"\n",
+            "version = 3\n[vault.keepassxc]\ndatabase = \"~/db.kdbx\"\n",
         );
         let configured = credential_bridge_config::DaemonConfig::from_paths(&ctx.paths);
         let paths = credential_bridge_proto::ipc::control::DaemonPaths {

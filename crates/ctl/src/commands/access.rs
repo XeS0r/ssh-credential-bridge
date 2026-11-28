@@ -160,7 +160,7 @@ fn profile_grants(
             "-".to_owned(),
         )),
         (Some(_), _) if config.agent.is_none() => {
-            grants.push(grant("ssh", "no keys".to_owned(), "no [agent]".to_owned(), "-".to_owned()))
+            grants.push(grant("ssh", "no keys".to_owned(), "no [agent.NAME]".to_owned(), "-".to_owned()))
         }
         (Some(ssh), Some(keys)) => {
             if keys.is_empty() {
@@ -462,7 +462,7 @@ mod tests {
         write_config(
             ctx,
             &format!(
-                "version = 2\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n[gpg]\n\
+                "version = 3\n[agent.fido]\nsocket = \"/fido.sock\"\n[gpg]\n\
                  [source.gh-work]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\nconfirm = \"1h\"\n\
                  [source.ci]\ntype = \"github\"\nauth = \"pat\"\ntoken = \"op://CI/github/credential\"\n\
                  [profile.build]\nssh = {{ keys = [\"fido\", {{ key = \"{fingerprint}\", confirm = \"always\" }}] }}\n\

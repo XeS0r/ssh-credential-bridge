@@ -1104,7 +1104,7 @@ mod tests {
     fn access_shows_confirm_of_allowed_gpg_operations_only() {
         let (_dir, ctx) = context();
         let config = Config::parse(
-            "version = 2\n[gpg]\n[profile.s]\ngpg = { allow = [\"sign\"], confirm = \"8h\" }\n\
+            "version = 3\n[gpg]\n[profile.s]\ngpg = { allow = [\"sign\"], confirm = \"8h\" }\n\
              [profile.d]\ngpg = { allow = [\"decrypt\"], confirm = { sign = \"always\" } }\n\
              [server.a]\nknown_host = \"a\"\nprofile = \"d\"\n[server.b]\nknown_host = \"b\"\nprofile = \"s\"\n",
             &ctx.paths,
@@ -1121,7 +1121,7 @@ mod tests {
     fn profile_tree_names_single_keys() {
         let (_dir, ctx) = context();
         let fingerprint = credential_bridge_config::KeyEntry::parse(&test_key(1)).unwrap().to_string();
-        let base = "version = 2\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n[profile.p]\n";
+        let base = "version = 3\n[agent.fido]\nsocket = \"/fido.sock\"\n[profile.p]\n";
         for (keys, expected) in [
             (
                 format!("[\"fido\", \"{fingerprint}\"]"),
@@ -1219,7 +1219,7 @@ mod tests {
     }
 
     const CONFIG: &str = r#"# my configuration
-version = 2
+version = 3
 
 [source.github]
 type = "github"
@@ -2079,7 +2079,7 @@ ssh = { keys = "all", confirm = "8h" }
 
         // An invalid file that names the server: it is cleaned up and removed, which
         // here also makes the file valid again.
-        let invalid = "version = 2\n[server.box]\nhost_keys = []\nprofile = \"nope\"\n";
+        let invalid = "version = 3\n[server.box]\nhost_keys = []\nprofile = \"nope\"\n";
         write_config(&ctx, invalid);
         let message = server_remove_with(&ctx, &remove("nope", true), &shell, &mut Report::default())
             .unwrap_err()

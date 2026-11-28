@@ -578,7 +578,7 @@ mod tests {
     #[test]
     fn token_subjects_name_rule_and_protocol() {
         let config = Config::parse(
-            "version = 2\n[source.x]\ntype = \"helper\"\nhelper = \"manager\"\n[profile.p]\n\
+            "version = 3\n[source.x]\ntype = \"helper\"\nhelper = \"manager\"\n[profile.p]\n\
              [[profile.p.git]]\nurl = \"https://github.com/acme/public\"\nsource = \"x\"\n\
              [[profile.p.git]]\nurl = \"https://github.com/acme/*\"\nsource = \"x\"\n\
              [[profile.p.git]]\nurl = \"http://github.com/acme/*\"\nsource = \"x\"\n",

@@ -14,18 +14,16 @@ fn paths(home: &Path) -> Paths {
 
 /// A hand-written file with comments and alignment that every edit must keep.
 const HAND: &str = r#"# my configuration
-version = 2
+version = 3
 
-[agent]
+[agent-proxy]
 add_to = "fido"                     # ssh-add goes here
 
 # the agents
-[[agent.upstream]]
-name   = "fido"
+[agent.fido]
 socket = "~/.ssh/agent.sock"
 
-[[agent.upstream]]
-name   = "yubikey"                  # OpenPGP card
+[agent.yubikey]                     # OpenPGP card
 socket = "gpgconf:agent-ssh-socket"
 
 [source.github]                     # gh is logged in
@@ -90,7 +88,7 @@ fn upstreams() {
     let text = doc.to_text();
     keeps_comments(&text);
     assert!(
-        text.contains("socket = \"gpgconf:agent-ssh-socket\"\n\n[[agent.upstream]]\nname = \"1password\"\n"),
+        text.contains("socket = \"gpgconf:agent-ssh-socket\"\n\n[agent.1password]\nsocket = \"~/.1password/agent.sock\"\n"),
         "{text}"
     );
     let config = valid(&dir, &doc);
@@ -106,7 +104,7 @@ fn upstreams() {
     assert_eq!(config.agent.as_ref().unwrap().upstreams[2].socket, SocketSpec::Path("/run/op.sock".into()));
 
     doc.remove_upstream("fido").unwrap();
-    assert!(!doc.to_text().contains("\"fido\""));
+    assert!(!doc.to_text().contains("[agent.fido]"), "{}", doc.to_text());
     valid(&dir, &doc);
     assert!(matches!(doc.remove_upstream("fido"), Err(EditError::NotFound { .. })));
 }
@@ -187,7 +185,10 @@ fn upstreams_in_use_are_not_removed() {
         other => panic!("{other:?}"),
     }
     let error = doc.remove_upstream("fido").unwrap_err();
-    assert!(matches!(&error, EditError::InUse { users, .. } if users == &["agent.add_to"]), "{error:?}");
+    assert!(
+        matches!(&error, EditError::InUse { users, .. } if users == &["agent-proxy.add_to"]),
+        "{error:?}"
+    );
     assert!(error.to_string().contains("agent set --add-to"), "{error}");
     assert_eq!(doc.to_text(), HAND);
 }
@@ -200,23 +201,23 @@ fn first_upstream_in_an_empty_file() {
     doc.set_add_to(Some("main")).unwrap();
     assert_eq!(
         doc.to_text(),
-        "version = 2\n\n[agent]\nadd_to = \"main\"\n\n[[agent.upstream]]\nname = \"main\"\nsocket = \"~/agents/main.sock\"\n"
+        "version = 3\n\n[agent.main]\nsocket = \"~/agents/main.sock\"\n\n[agent-proxy]\nadd_to = \"main\"\n"
     );
     valid(&dir, &doc);
     doc.set_add_to(None).unwrap();
     doc.remove_upstream("main").unwrap();
-    assert_eq!(doc.to_text(), "version = 2\n");
+    assert_eq!(doc.to_text(), "version = 3\n");
 }
 
 #[test]
 fn a_written_agent_header_stays() {
-    let text = "version = 2\n\n# my agents\n[agent]\n";
+    let text = "version = 3\n\n# my agents\n[agent-proxy]\n";
     let (dir, mut doc) = open(text);
     doc.add_upstream("a", "/a.sock").unwrap();
-    assert_eq!(doc.to_text(), format!("{text}\n[[agent.upstream]]\nname = \"a\"\nsocket = \"/a.sock\"\n"));
+    assert_eq!(doc.to_text(), format!("{text}\n[agent.a]\nsocket = \"/a.sock\"\n"));
     valid(&dir, &doc);
     // Implicit parents stay implicit when a value lands below them.
-    let (dir, mut doc) = open("version = 2\n\n[vault.keepassxc]\ndatabase = \"/db.kdbx\"\n");
+    let (dir, mut doc) = open("version = 3\n\n[vault.keepassxc]\ndatabase = \"/db.kdbx\"\n");
     doc.set_keepassxc(KeepassxcKey::KeyFile, Some("/k")).unwrap();
     assert!(!doc.to_text().contains("[vault]\n"));
     valid(&dir, &doc);
@@ -558,11 +559,12 @@ fn vault_gpg_daemon() {
 
 #[test]
 fn inline_tables_are_edited_in_place_and_odd_layouts_refused() {
-    let (dir, mut doc) = open("version = 2\nagent = { upstream = [{ name = \"a\", socket = \"/a\" }] }\n");
+    let (dir, mut doc) = open("version = 3\nagent = { a = { socket = \"/a\" } }\n");
+    assert_eq!(doc.upstream_names(), ["a"]);
     assert!(matches!(doc.add_upstream("b", "/b"), Err(EditError::Unsupported { .. })));
-    let (_, mut other) = open("version = 2\n[profile.p.ssh]\nkeys = \"all\"\n");
+    let (_, mut other) = open("version = 3\n[profile.p.ssh]\nkeys = \"all\"\n");
     other.set_profile("p", &setting("ssh.confirm=8h")).unwrap();
-    assert_eq!(other.to_text(), "version = 2\n[profile.p.ssh]\nkeys = \"all\"\nconfirm = \"8h\"\n");
+    assert_eq!(other.to_text(), "version = 3\n[profile.p.ssh]\nkeys = \"all\"\nconfirm = \"8h\"\n");
     drop(dir);
     let _ = doc.to_text();
 }

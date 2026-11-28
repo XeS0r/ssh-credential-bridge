@@ -929,7 +929,7 @@ mod tests {
 
     /// A source per vault kind that needs no tool lookup (`cmd`), one into Bitwarden, one
     /// into KeePassXC.
-    const SOURCES: &str = "version = 2\n\n[source.ci]\ntype = \"gitlab\"\nhost = \"gitlab.example.com\"\n\
+    const SOURCES: &str = "version = 3\n\n[source.ci]\ntype = \"gitlab\"\nhost = \"gitlab.example.com\"\n\
                            token = \"bw://ci/token\"\n\n[source.home]\ntype = \"forgejo\"\nhost = \"git.example.org\"\n\
                            token = \"keepassxc://Dev/forgejo/password\"\n\n[source.ops]\ntype = \"gitlab\"\n\
                            host = \"gitlab.ops.example\"\ntoken = \"cmd:my-token-script\"\n\n[source.work]\n\
@@ -968,7 +968,7 @@ mod tests {
         write_config(
             &ctx,
             &format!(
-                "version = 2\n[source.ops]\ntype = \"gitlab\"\nhost = \"gl.example\"\ntoken = \"cmd:my-token-script\"\n\
+                "version = 3\n[source.ops]\ntype = \"gitlab\"\nhost = \"gl.example\"\ntoken = \"cmd:my-token-script\"\n\
                  [vault.keepassxc]\ndatabase = \"{}\"\n",
                 database.display()
             ),

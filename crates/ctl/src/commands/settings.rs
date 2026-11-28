@@ -85,7 +85,7 @@ mod tests {
     use super::*;
     use crate::commands::test_support::{context, write_config};
 
-    const TEXT: &str = "version = 2   # schema\n\n[profile.dev]\nssh = { keys = \"all\" }\n";
+    const TEXT: &str = "version = 3   # schema\n\n[profile.dev]\nssh = { keys = \"all\" }\n";
 
     fn text(ctx: &Context) -> String {
         std::fs::read_to_string(&ctx.config_path).unwrap()

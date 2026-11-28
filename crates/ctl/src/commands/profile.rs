@@ -591,7 +591,7 @@ mod tests {
     use crate::cli::{RuleSetArgs, WriteArgs};
     use crate::commands::test_support::{context, test_key, write_config};
 
-    const TEXT: &str = "version = 2\n\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n\n\
+    const TEXT: &str = "version = 3\n\n[agent.fido]\nsocket = \"/fido.sock\"\n\n\
                         [source.github]\ntype = \"github\"\nauth = \"gh\"\n\n\
                         # for build machines\n[profile.build]\nssh = { keys = \"all\" }   # everything\n";
 
@@ -711,7 +711,7 @@ mod tests {
             (set("build", &[], &["colour"]), "unknown profile key"),
             (set("build", &["signing=ssh"], &["signing"]), "both set and unset"),
             (set("nope", &["signing=ssh"], &[]), "no profile.nope"),
-            (set("build", &["ssh.keys=yubikey"], &[]), "\"yubikey\" is not an [[agent.upstream]] name"),
+            (set("build", &["ssh.keys=yubikey"], &[]), "\"yubikey\" is not an agent ([agent.NAME])"),
             (set("build", &["gpg=sign"], &[]), "no [gpg] table"),
             (set("unregistered", &["gpg=sign"], &[]), "allows only ssh.keys"),
         ] {
@@ -784,7 +784,7 @@ mod tests {
         for (value, hint) in [
             ("ssh.keys=twice", "2 keys have this comment"),
             ("ssh.keys=no one@here", "no key in your agents has this comment"),
-            ("ssh.keys=yubikey", "\"yubikey\" is not an [[agent.upstream]] name"),
+            ("ssh.keys=yubikey", "\"yubikey\" is not an agent ([agent.NAME])"),
         ] {
             let message = format!("{:#}", run(&ctx, set("build", &[value], &[])).unwrap_err());
             assert!(message.contains(hint), "{value}: {message}");

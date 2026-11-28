@@ -20,7 +20,7 @@ const DAEMON: &str = env!("CARGO_BIN_EXE_credential-bridged");
 /// (keys of `b`, git rules, gpg sign, no hops), and the built-in `profile.unregistered`
 /// (no keys, no tokens, no gpg) for every other host.
 const CONFIG: &str = r#"
-version = 2
+version = 3
 
 [daemon]
 socket = "{dir}/s/agent.sock"
@@ -28,15 +28,13 @@ forward_socket = "{dir}/s/agent-forward.sock"
 control_socket = "{dir}/s/control.sock"
 audit_log = "{dir}/audit.log"
 
-[agent]
+[agent-proxy]
 add_to = "a"
 
-[[agent.upstream]]
-name = "a"
+[agent.a]
 socket = "{dir}/a.sock"
 
-[[agent.upstream]]
-name = "b"
+[agent.b]
 socket = "{dir}/b.sock"
 
 [gpg]
@@ -1056,8 +1054,8 @@ fn control_socket_and_reload() {
         list(&mut forward)
     };
     for (invalid, hint) in [
-        ("version = 2\n[profile.unregistered]\nssh = { keys = [\"nope\"] }\n", "\"nope\""),
-        ("version = 2\n[profile.default]\nssh = { keys = \"all\" }\n", "profile.unregistered"),
+        ("version = 3\n[profile.unregistered]\nssh = { keys = [\"nope\"] }\n", "\"nope\""),
+        ("version = 2\n", "unsupported configuration version 2"),
     ] {
         std::fs::write(&s.daemon.config, invalid).unwrap();
         let control::Response::Error(error) = control(&s.daemon, &control::Request::Reload) else {
@@ -1358,7 +1356,7 @@ fn confirm_separates_hops() {
 fn token_only_mode_and_clean_exit() {
     let dir = short_tempdir();
     let config = r#"
-version = 2
+version = 3
 [daemon]
 socket = "{dir}/s/agent.sock"
 forward_socket = "{dir}/s/agent-forward.sock"
@@ -1423,10 +1421,9 @@ fn certificates_by_the_fingerprint_of_their_key() {
     let (cert, key) = FakeAgent::spawn_certificate(s.dir.path().join("cert.sock"), "cert");
     let fingerprint = key.fingerprint(ssh_key::HashAlg::Sha256);
     let text = std::fs::read_to_string(&s.daemon.config).unwrap();
-    let text = text.replace("keys = [\"b\"]", &format!("keys = [\"{fingerprint}\"]")).replace(
-        "[gpg]",
-        &format!("[[agent.upstream]]\nname = \"cert\"\nsocket = \"{}\"\n\n[gpg]", cert.socket.display()),
-    );
+    let text = text
+        .replace("keys = [\"b\"]", &format!("keys = [\"{fingerprint}\"]"))
+        .replace("[gpg]", &format!("[agent.cert]\nsocket = \"{}\"\n\n[gpg]", cert.socket.display()));
     std::fs::write(&s.daemon.config, text).unwrap();
     assert!(matches!(control(&s.daemon, &control::Request::Reload), control::Response::Reloaded));
 
