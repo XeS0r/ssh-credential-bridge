@@ -14,8 +14,10 @@ timeout = 20
 max_retries = 3
 retry_wait_time = 2
 max_concurrency = 16
-# 429: rate limited (mostly GitHub); the link existed, it was only not served.
-accept = ["200..=299", "429"]
+# 429: rate limited (mostly GitHub); 502-504: the server or a gateway was busy or
+# down for a moment (GitHub answers 503 now and then, even after the retries above).
+# Either way the link existed, it was only not served; a dead link is a 404.
+accept = ["200..=299", "429", "502..=504"]
 
 # Generated or vendored files that are not part of the repository.
 exclude_path = [
