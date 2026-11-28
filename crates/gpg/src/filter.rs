@@ -89,6 +89,12 @@ pub enum DenyReason {
     /// A key the profile's `keys` does not list (`SIGKEY`/`SETKEY`), or `PKSIGN` /
     /// `PKDECRYPT` without such a key selected.
     KeyNotPermitted,
+    /// `SIGKEY`/`SETKEY` with anything but exactly one keygrip: gpg-agent would still
+    /// select a key from the first word, one the bridge could not name.
+    MalformedKey,
+    /// `PKSIGN`/`PKDECRYPT` that needs an approval without a key selected in this
+    /// connection: the dialog could not say which key signs or decrypts.
+    NoKeySelected,
     /// Not on any list.
     Unknown,
 }
@@ -111,6 +117,8 @@ impl DenyReason {
             DenyReason::Blocked => "always blocked",
             DenyReason::NotPermitted => "not allowed by the profile",
             DenyReason::KeyNotPermitted => "key not allowed by the profile",
+            DenyReason::MalformedKey => "needs exactly one keygrip",
+            DenyReason::NoKeySelected => "needs a key selected with SIGKEY or SETKEY first",
             DenyReason::Unknown => "not on the allowlist",
         }
     }
@@ -190,9 +198,12 @@ pub fn check_command(policy: &GpgPolicy, verb: &str, args: &[u8]) -> Verdict {
 mod tests {
     use super::*;
 
-    const NONE: GpgPolicy = GpgPolicy { sign: false, decrypt: false, keys: None };
-    const SIGN: GpgPolicy = GpgPolicy { sign: true, decrypt: false, keys: None };
-    const BOTH: GpgPolicy = GpgPolicy { sign: true, decrypt: true, keys: None };
+    const NONE: GpgPolicy =
+        GpgPolicy { sign: false, decrypt: false, keys: None, confirm_sign: false, confirm_decrypt: false };
+    const SIGN: GpgPolicy =
+        GpgPolicy { sign: true, decrypt: false, keys: None, confirm_sign: false, confirm_decrypt: false };
+    const BOTH: GpgPolicy =
+        GpgPolicy { sign: true, decrypt: true, keys: None, confirm_sign: false, confirm_decrypt: false };
 
     #[test]
     fn housekeeping_always_allowed() {
@@ -211,7 +222,8 @@ mod tests {
         assert_eq!(check_command(&SIGN, "pksign", b"--hash=sha256"), Verdict::Allow);
         assert_eq!(check_command(&SIGN, "PKDECRYPT", b""), Verdict::Deny(DenyReason::NotPermitted));
         assert_eq!(check_command(&BOTH, "PKDECRYPT", b""), Verdict::Allow);
-        let decrypt_only = GpgPolicy { sign: false, decrypt: true, keys: None };
+        let decrypt_only =
+            GpgPolicy { sign: false, decrypt: true, keys: None, confirm_sign: false, confirm_decrypt: false };
         assert_eq!(check_command(&decrypt_only, "PKDECRYPT", b""), Verdict::Allow);
         assert_eq!(check_command(&decrypt_only, "PKSIGN", b""), Verdict::Deny(DenyReason::NotPermitted));
     }

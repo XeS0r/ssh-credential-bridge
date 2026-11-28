@@ -239,8 +239,19 @@ mod tests {
     fn profile(ssh: bool, git: bool, gpg: bool, hops: Hops) -> Profile {
         Profile {
             name: "p".into(),
-            ssh: ssh.then_some(SshPolicy { keys: KeySelection::All, confirm: Confirm::Never }),
-            gpg: GpgPolicy { sign: gpg, decrypt: false, keys: None },
+            gpg_confirm: Default::default(),
+            ssh: ssh.then_some(SshPolicy {
+                keys: KeySelection::All,
+                confirm: Confirm::Never,
+                entry_confirm: Vec::new(),
+            }),
+            gpg: GpgPolicy {
+                sign: gpg,
+                decrypt: false,
+                keys: None,
+                confirm_sign: false,
+                confirm_decrypt: false,
+            },
             hops,
             signing: None,
             git: if git {
@@ -249,6 +260,7 @@ mod tests {
                     source: "github".into(),
                     permissions: Default::default(),
                     per: Default::default(),
+                    confirm: None,
                 }]
             } else {
                 vec![]
@@ -351,7 +363,8 @@ mod tests {
     #[test]
     fn the_bridge_is_hidden_from_unregistered_and_unrecognised_connections() {
         let config = config(true);
-        let all = profile(true, true, true, Hops { ssh: true, git: true, gpg: true });
+        let all =
+            profile(true, true, true, Hops { ssh: true, git: true, gpg: true, confirm: Default::default() });
         let unregistered = Profile::unregistered();
         let mut c = ctx(&config, SocketRole::Forward, Some(&unregistered));
         c.server = None;
@@ -381,7 +394,12 @@ mod tests {
         let config = config(false);
         let with_ssh = profile(true, false, false, Hops::default());
         let without_ssh = profile(false, false, false, Hops::default());
-        let no_hop_ssh = profile(true, false, false, Hops { ssh: false, git: false, gpg: false });
+        let no_hop_ssh = profile(
+            true,
+            false,
+            false,
+            Hops { ssh: false, git: false, gpg: false, confirm: Default::default() },
+        );
         for message in [Message::RequestIdentities, sign()] {
             assert_eq!(decide(&ctx(&config, SocketRole::Local, None), &message), Decision::Allow);
             assert_eq!(
@@ -412,7 +430,12 @@ mod tests {
         let config = config(false);
         let git = profile(false, true, false, Hops::default());
         let no_git = profile(true, false, false, Hops::default());
-        let hop_git = profile(false, true, false, Hops { ssh: true, git: true, gpg: false });
+        let hop_git = profile(
+            false,
+            true,
+            false,
+            Hops { ssh: true, git: true, gpg: false, confirm: Default::default() },
+        );
         assert_eq!(allows_git(&ctx(&config, SocketRole::Forward, Some(&git))), Decision::Allow);
         assert!(matches!(allows_git(&ctx(&config, SocketRole::Local, Some(&git))), Decision::Refuse(_)));
         assert!(matches!(allows_git(&ctx(&config, SocketRole::Forward, None)), Decision::Refuse(_)));

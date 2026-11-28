@@ -354,11 +354,12 @@ credential-bridge-ctl vault setup keepassxc
 credential-bridge-ctl source test work
 ```
 
-The bridge never asks for a password itself. 1Password and pass show their own approval
-(the desktop app, gpg-agent's pinentry); Bitwarden and KeePassXC with a database file
-are unlocked with `credential-bridge-ctl vault unlock`. Only KeePassXC has settings;
-`vault setup` on any other vault says why it needs none. No vault at all? `gh` (the
-default for GitHub) or any git credential helper works too:
+The bridge never asks for a password itself; its own dialogs (`confirm`) only ask yes or
+no. 1Password and pass show their own approval (the desktop app, gpg-agent's pinentry);
+Bitwarden and KeePassXC with a database file are unlocked with
+`credential-bridge-ctl vault unlock`. Only KeePassXC has settings; `vault setup` on any
+other vault says why it needs none. No vault at all? `gh` (the default for GitHub) or
+any git credential helper works too:
 `credential-bridge-ctl source add helper corp --helper manager`.
 
 ## How it works
@@ -397,32 +398,36 @@ the reasons behind it.
 
 ## Everyday use
 
-| You want to …                       | Run                                                                                                  |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| see all servers and their profiles  | `credential-bridge-ctl server list`, `server show NAME`                                              |
-| see the whole configuration         | `credential-bridge-ctl config show` (built-in values marked)                                         |
-| apply a config edited by hand       | `credential-bridge-ctl daemon reload` (`[daemon]`, `[vault]`: `daemon stop`, `daemon start`)         |
-| let a server sign only after asking | `credential-bridge-ctl profile set dev ssh.confirm=8h`                                               |
-| give a server another profile       | `credential-bridge-ctl server set NAME --profile build`                                              |
-| see the keys a server gets          | `credential-bridge-ctl server keys NAME`                                                             |
-| give a server exactly one key       | `credential-bridge-ctl profile set NAME ssh.keys=SHA256:…` (or `~/.ssh/id_work.pub`, or its comment) |
-| give a server one of your gh logins | `credential-bridge-ctl source add github work --user LOGIN`, then a rule with `--source work`        |
-| let a server use one gpg key only   | `credential-bridge-ctl profile set NAME gpg.keys=you@example.com` (or a fingerprint or keygrip)      |
-| test which token a URL would get    | `credential-bridge-ctl server token NAME https://github.com/my-org/app`                              |
-| see what was asked and answered     | `credential-bridge-ctl log -f`                                                                       |
-| find out why something doesn't work | `credential-bridge-ctl check`, `check NAME` or `check --all` (servers)                               |
-| follow a server's new host key      | nothing to do once ssh knows it (`ssh NAME`); pinned: `server add`                                   |
-| see the vaults and what to do next  | `credential-bridge-ctl vault list`, `vault show NAME`                                                |
-| test the secret of a source         | `credential-bridge-ctl source test NAME` (never shows the secret)                                    |
-| use a KeePassXC database file       | `credential-bridge-ctl vault setup keepassxc` (`vault forget keepassxc` undoes it)                   |
-| unlock Bitwarden for 8 hours        | `credential-bridge-ctl vault unlock bitwarden`                                                       |
-| create a GitHub App for an org      | `credential-bridge-ctl source add github NAME --auth app --create --org my-org --private-key op://…` |
-| use gpg on a server                 | `credential-bridge-ctl gpg setup NAME` prints what to add there                                      |
-| lock a vault again                  | `credential-bridge-ctl vault lock bitwarden` (`--all` for every vault), drops its cached tokens      |
-| lock every key for a moment         | `ssh-add -x` (and `ssh-add -X` to unlock)                                                            |
-| remove a server again               | `credential-bridge-ctl server remove NAME --remote`                                                  |
-| clean up a host without an entry    | `credential-bridge-ctl server uninstall user@host`                                                   |
-| update credential-bridge            | the new release's `install.sh`, or `nix run …#install` again                                         |
+| You want to …                       | Run                                                                                                            |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| see all servers and their profiles  | `credential-bridge-ctl server list`, `server show NAME`                                                        |
+| see the whole configuration         | `credential-bridge-ctl config show` (built-in values marked)                                                   |
+| apply a config edited by hand       | `credential-bridge-ctl daemon reload` (`[daemon]`, `[vault]`: `daemon stop`, `daemon start`)                   |
+| let a server sign only after asking | `credential-bridge-ctl profile set dev ssh.confirm=8h`                                                         |
+| ask before one key signs            | `credential-bridge-ctl profile set dev 'ssh.confirm[~/.ssh/id_prod.pub]=always'`                               |
+| ask before a token goes out         | `credential-bridge-ctl source set work --confirm 1h`, or per rule: `profile rule set dev URL --confirm always` |
+| ask before gpg decrypts             | `credential-bridge-ctl profile set dev gpg.confirm.decrypt=always`                                             |
+| give a server another profile       | `credential-bridge-ctl server set NAME --profile build`                                                        |
+| see the keys a server gets          | `credential-bridge-ctl server keys NAME`                                                                       |
+| see what every server may use       | `credential-bridge-ctl access` (tree), `access --list`, `access --by key` or `--by source`, `--json`           |
+| give a server exactly one key       | `credential-bridge-ctl profile set NAME ssh.keys=SHA256:…` (or `~/.ssh/id_work.pub`, or its comment)           |
+| give a server one of your gh logins | `credential-bridge-ctl source add github work --user LOGIN`, then a rule with `--source work`                  |
+| let a server use one gpg key only   | `credential-bridge-ctl profile set NAME gpg.keys=you@example.com` (or a fingerprint or keygrip)                |
+| test which token a URL would get    | `credential-bridge-ctl server token NAME https://github.com/my-org/app`                                        |
+| see what was asked and answered     | `credential-bridge-ctl log -f`                                                                                 |
+| find out why something doesn't work | `credential-bridge-ctl check`, `check NAME` or `check --all` (servers)                                         |
+| follow a server's new host key      | nothing to do once ssh knows it (`ssh NAME`); pinned: `server add`                                             |
+| see the vaults and what to do next  | `credential-bridge-ctl vault list`, `vault show NAME`                                                          |
+| test the secret of a source         | `credential-bridge-ctl source test NAME` (never shows the secret)                                              |
+| use a KeePassXC database file       | `credential-bridge-ctl vault setup keepassxc` (`vault forget keepassxc` undoes it)                             |
+| unlock Bitwarden for 8 hours        | `credential-bridge-ctl vault unlock bitwarden`                                                                 |
+| create a GitHub App for an org      | `credential-bridge-ctl source add github NAME --auth app --create --org my-org --private-key op://…`           |
+| use gpg on a server                 | `credential-bridge-ctl gpg setup NAME` prints what to add there                                                |
+| lock a vault again                  | `credential-bridge-ctl vault lock bitwarden` (`--all` for every vault), drops its cached tokens                |
+| lock every key for a moment         | `ssh-add -x` (and `ssh-add -X` to unlock)                                                                      |
+| remove a server again               | `credential-bridge-ctl server remove NAME --remote`                                                            |
+| clean up a host without an entry    | `credential-bridge-ctl server uninstall user@host`                                                             |
+| update credential-bridge            | the new release's `install.sh`, or `nix run …#install` again                                                   |
 
 Problems show up where you see them, also in git's output on the server:
 
@@ -464,9 +469,10 @@ type = "github"
 auth = "gh"
 
 [source.github-work]                        # a second gh account
-type = "github"
-auth = "gh"
-user = "my-work-login"                      # this one, whichever account gh has active
+type    = "github"
+auth    = "gh"
+user    = "my-work-login"                   # this one, whichever account gh has active
+confirm = "1h"                              # a dialog before its tokens go out
 
 [source.my-org]                             # written by `ctl source add github --auth app --create`
 type            = "github"
@@ -490,6 +496,7 @@ hops = { ssh = true, git = false, gpg = false }
 url         = "https://github.com/my-org/*"
 source      = "my-org"
 permissions = { contents = "write" }        # one token per repository
+confirm     = { for = "8h", remember = "owner" }  # one dialog covers all of my-org
 
 [[profile.build.git]]
 url    = "https://gitlab.example.com/team/*"
@@ -513,40 +520,41 @@ known_host = "buildserver"                  # its host keys in known_hosts
 profile    = "build"
 ```
 
-| Setting                       | Meaning                                                                                                                                                                                                                                                                                                                                              |
-| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `[daemon]`                    | `socket`, `forward_socket`, `control_socket`, `audit_log`; defaults under `~/.local/state/credential-bridge/`                                                                                                                                                                                                                                        |
-| `[[agent.upstream]]`          | a real agent: a path, or `gpgconf:<socket name>`; without `[agent]` the proxy only hands out tokens                                                                                                                                                                                                                                                  |
-| `source.*.type`               | `github` (`auth = "gh"`, `"pat"`, `"app"`), `gitlab`, `forgejo`, `gitea`, `helper` (any git credential helper, e.g. `helper = "manager"`)                                                                                                                                                                                                            |
-| `source.*.user`               | for `auth = "gh"`: the gh account (GitHub login) whose tokens servers get, whichever account gh has active; without it the active one, which `gh auth switch` changes (`ctl check` warns while gh has several accounts for the host)                                                                                                                 |
-| `source.*.cache`              | `true` (default): tokens of `pat`, `app`, `gitlab`, `forgejo`, `gitea` sources stay in the bridge until `erase`, a lock or a reload changing the source; `false` (`source add … --no-cache`): each git request reads the vault (1Password: an approval each time) or mints an App token                                                              |
-| vault references              | see [Tokens from the vault you already use](#tokens-from-the-vault-you-already-use)                                                                                                                                                                                                                                                                  |
-| `[vault.keepassxc]`           | `database` and optional `key_file` (written by `ctl vault setup keepassxc`): KeePassXC through `keepassxc-cli` after `ctl vault unlock keepassxc`; required on macOS (Linux without it: the running app)                                                                                                                                             |
-| `profile.*.ssh`               | `keys = "all"`, a list, or `[]`; a list entry is an upstream name (all its keys) or one key as `SHA256:…` fingerprint or public key line (a certificate counts by its key); `confirm = "never"` (default), `"always"` (a dialog for every signature) or a duration such as `"8h"` (a dialog per server, key and local process, remembered that long) |
-| `[profile.unregistered]`      | built in for servers without an entry: `ssh = { keys = [], confirm = "always" }`, all hops off, never git rules, gpg or signing; fields you write override it (`keys` is required with `ssh`)                                                                                                                                                        |
-| `profile.*.hops`              | what hosts behind the server may use; default `{ ssh = true, git = false, gpg = false }`, like plain agent forwarding                                                                                                                                                                                                                                |
-| `profile.*.gpg`               | `["sign"]`, `["decrypt"]` or both (needs `[gpg]`); or `{ allow = [...], keys = ["<keygrip>", …] }` for those keys only: others look missing to the server (`ctl profile set … gpg.keys=` also takes fingerprints, key IDs and e-mail addresses and writes their keygrips)                                                                            |
-| `profile.*.git`               | rules in order, first match wins: `url`, `source`, and for GitHub Apps `permissions` and `per = "repo"` (default) or `"owner"`                                                                                                                                                                                                                       |
-| `server.*.known_host`         | the server's name in known_hosts (`HostKeyAlias`, else the host name, `[host]:port` for another port), lowercase; its keys there are followed. `known_hosts_files` when ssh reads other files than `~/.ssh/known_hosts{,2}` and `/etc/ssh/ssh_known_hosts{,2}` (Homebrew's ssh: `/opt/homebrew/etc/ssh`)                                             |
-| `server.*.host_keys`          | instead of `known_host`: pinned host keys (`server add --pin`)                                                                                                                                                                                                                                                                                       |
-| `server.*.git_config = false` | ctl leaves the git config on that server alone and prints the lines instead (`server add --no-git-config`)                                                                                                                                                                                                                                           |
+| Setting                        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[daemon]`                     | `socket`, `forward_socket`, `control_socket`, `audit_log`; defaults under `~/.local/state/credential-bridge/`                                                                                                                                                                                                                                                                                                                                                                          |
+| `[[agent.upstream]]`           | a real agent: a path, or `gpgconf:<socket name>`; without `[agent]` the proxy only hands out tokens                                                                                                                                                                                                                                                                                                                                                                                    |
+| `source.*.type`                | `github` (`auth = "gh"`, `"pat"`, `"app"`), `gitlab`, `forgejo`, `gitea`, `helper` (any git credential helper, e.g. `helper = "manager"`)                                                                                                                                                                                                                                                                                                                                              |
+| `source.*.user`                | for `auth = "gh"`: the gh account (GitHub login) whose tokens servers get, whichever account gh has active; without it the active one, which `gh auth switch` changes (`ctl check` warns while gh has several accounts for the host)                                                                                                                                                                                                                                                   |
+| `source.*.cache`               | `true` (default): tokens of `pat`, `app`, `gitlab`, `forgejo`, `gitea` sources stay in the bridge until `erase`, a lock or a reload changing the source; `false` (`source add … --no-cache`): each git request reads the vault (1Password: an approval each time) or mints an App token                                                                                                                                                                                                |
+| vault references               | see [Tokens from the vault you already use](#tokens-from-the-vault-you-already-use)                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `[vault.keepassxc]`            | `database` and optional `key_file` (written by `ctl vault setup keepassxc`): KeePassXC through `keepassxc-cli` after `ctl vault unlock keepassxc`; required on macOS (Linux without it: the running app)                                                                                                                                                                                                                                                                               |
+| `profile.*.ssh`                | `keys = "all"`, a list, or `[]`; a list entry is an upstream name (all its keys) or one key as `SHA256:…` fingerprint or public key line (a certificate counts by its key), or either as a table with its own `confirm`: `{ key = "SHA256:…", confirm = "always" }`, `{ upstream = "fido", confirm = "8h" }`; `confirm = "never"` (default), `"always"` (a dialog for every signature) or a duration such as `"8h"` (a dialog per server, key and local process, remembered that long) |
+| `[profile.unregistered]`       | built in for servers without an entry: `ssh = { keys = [], confirm = "always" }`, all hops off, never git rules, gpg or signing; fields you write override it (`keys` is required with `ssh`)                                                                                                                                                                                                                                                                                          |
+| `profile.*.hops`               | what hosts behind the server may use; default `{ ssh = true, git = false, gpg = false }`, like plain agent forwarding; `confirm = "separate"` (default: an approval for the server does not cover hosts behind it) or `"shared"`                                                                                                                                                                                                                                                       |
+| `profile.*.gpg`                | `["sign"]`, `["decrypt"]` or both (needs `[gpg]`); or `{ allow = [...], keys = ["<keygrip>", …], confirm = … }`: `keys` for those keys only (others look missing to the server; `ctl profile set … gpg.keys=` also takes fingerprints, key IDs and e-mail addresses and writes their keygrips), `confirm` a dialog before signing and decrypting, as one value or `{ sign = …, decrypt = … }`                                                                                          |
+| `profile.*.git`                | rules in order, first match wins: `url`, `source`, and for GitHub Apps `permissions` and `per = "repo"` (default) or `"owner"`; `confirm` replaces the source's                                                                                                                                                                                                                                                                                                                        |
+| `confirm` of sources and rules | a dialog before a token goes out (also a cached one): `"never"` (default), `"always"`, a duration (remembered per server and repository), or `{ for = "8h", remember = "repo" \| "owner" \| "rule" }` for what one approval covers                                                                                                                                                                                                                                                     |
+| `server.*.known_host`          | the server's name in known_hosts (`HostKeyAlias`, else the host name, `[host]:port` for another port), lowercase; its keys there are followed. `known_hosts_files` when ssh reads other files than `~/.ssh/known_hosts{,2}` and `/etc/ssh/ssh_known_hosts{,2}` (Homebrew's ssh: `/opt/homebrew/etc/ssh`)                                                                                                                                                                               |
+| `server.*.host_keys`           | instead of `known_host`: pinned host keys (`server add --pin`)                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `server.*.git_config = false`  | ctl leaves the git config on that server alone and prints the lines instead (`server add --no-git-config`)                                                                                                                                                                                                                                                                                                                                                                             |
 
 The commands for each part (`ctl` is `credential-bridge-ctl`):
 
-| Part                            | Commands (each with `--dry-run`)                                                                             |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| a new file                      | `ctl init`                                                                                                   |
-| the whole file                  | `ctl config show` (with built-in values), `config path`, `config check`, `config edit`                       |
-| `[daemon]`                      | `ctl daemon set --audit-log PATH` (sockets and log change when the daemon restarts)                          |
-| `[agent]`, `[[agent.upstream]]` | `ctl agent add NAME SOCKET [--add-to]`, `agent list`, `agent set --add-to NAME`, `remove`                    |
-| `[source.*]`                    | `ctl source add github\|gitlab\|forgejo\|gitea\|helper NAME …`, `list`, `show`, `remove`                     |
-| a new GitHub App and its source | `ctl source add github NAME --auth app --create --private-key REFERENCE` (no `--dry-run`)                    |
-| `[profile.*]`                   | `ctl profile add NAME [KEY=VALUE…]`, `list`, `show`, `set NAME KEY=VALUE…`, `remove`                         |
-| `[[profile.*.git]]`             | `ctl profile rule add PROFILE URL --source NAME [--permission …] [--per owner]`, `remove`                    |
-| `[profile.unregistered]`        | `ctl profile set unregistered ssh.keys=… ssh.confirm=… hops.ssh=…`                                           |
-| `[server.*]`                    | `ctl server add NAME --profile P [--pin\|--follow]`, `server set NAME --profile P`, `list`, `show`, `remove` |
-| `[vault.keepassxc]`             | `ctl vault setup keepassxc [--database PATH]` (asks, offers restart and unlock), `vault forget`              |
-| `[gpg]`                         | `ctl gpg set --socket SOCKET`, `remove`                                                                      |
+| Part                            | Commands (each with `--dry-run`)                                                                                                                                        |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a new file                      | `ctl init`                                                                                                                                                              |
+| the whole file                  | `ctl config show` (with built-in values), `config path`, `config check`, `config edit`                                                                                  |
+| `[daemon]`                      | `ctl daemon set --audit-log PATH` (sockets and log change when the daemon restarts)                                                                                     |
+| `[agent]`, `[[agent.upstream]]` | `ctl agent add NAME SOCKET [--add-to]`, `agent list`, `agent set --add-to NAME`, `remove`                                                                               |
+| `[source.*]`                    | `ctl source add github\|gitlab\|forgejo\|gitea\|helper NAME … [--confirm …]`, `list`, `show`, `set NAME --user …\|--confirm …`, `remove`                                |
+| a new GitHub App and its source | `ctl source add github NAME --auth app --create --private-key REFERENCE` (no `--dry-run`)                                                                               |
+| `[profile.*]`                   | `ctl profile add NAME [KEY=VALUE…]`, `list`, `show`, `set NAME KEY=VALUE…`, `remove`                                                                                    |
+| `[[profile.*.git]]`             | `ctl profile rule add PROFILE URL --source NAME [--permission …] [--per owner] [--confirm … [--remember owner]]`, `set PROFILE URL --confirm …\|--no-confirm`, `remove` |
+| `[profile.unregistered]`        | `ctl profile set unregistered ssh.keys=… ssh.confirm=… 'ssh.confirm[ENTRY]=…' hops.ssh=… hops.confirm=…`                                                                |
+| `[server.*]`                    | `ctl server add NAME --profile P [--pin\|--follow]`, `server set NAME --profile P`, `list`, `show`, `remove`                                                            |
+| `[vault.keepassxc]`             | `ctl vault setup keepassxc [--database PATH]` (asks, offers restart and unlock), `vault forget`                                                                         |
+| `[gpg]`                         | `ctl gpg set --socket SOCKET`, `remove`                                                                                                                                 |
 
 Removing what something else still uses (a profile a server has, a source a rule names,
 an agent `add_to` or a profile names) is refused with the command that fixes it.
@@ -660,11 +668,11 @@ over 0.1 until it is removed, and `ctl check` warns about a 0.1 service left beh
 
 ### Programs
 
-| Program                    | Where          | What it is                                                                                                        |
-| -------------------------- | -------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `credential-bridged`       | your machine   | the daemon: agent proxy, policy, audit log; starts its workers on demand                                          |
-| `credential-bridge-ctl`    | your machine   | `init`, `check`, `log`, `config`, `completions`, `agent`, `source`, `profile`, `server`, `vault`, `gpg`, `daemon` |
-| `credential-bridge-remote` | on each server | `git` (credential helper), `gpg` (gpg shim), `setup`, `uninstall`, `query`                                        |
+| Program                    | Where          | What it is                                                                                                                  |
+| -------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `credential-bridged`       | your machine   | the daemon: agent proxy, policy, audit log; starts its workers on demand                                                    |
+| `credential-bridge-ctl`    | your machine   | `init`, `check`, `log`, `access`, `config`, `completions`, `agent`, `source`, `profile`, `server`, `vault`, `gpg`, `daemon` |
+| `credential-bridge-remote` | on each server | `git` (credential helper), `gpg` (gpg shim), `setup`, `uninstall`, `query`                                                  |
 
 Every command has `--help`; man pages and bash, zsh and fish completions come with the
 install. The audit log is `~/.local/state/credential-bridge/audit.log` on Linux and

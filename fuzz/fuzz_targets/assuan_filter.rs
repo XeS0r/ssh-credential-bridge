@@ -1,7 +1,8 @@
 //! The gpg tunnel as a server drives it: Assuan lines from the shim, the command filter,
 //! the shim's framer and the worker's filter session, with gpg-agent's turns mixed in.
 //!
-//! Input: the first byte selects the policy (bit 2: a key list of two keygrips); the rest
+//! Input: the first byte selects the policy (bit 2: a key list of two keygrips; bits 3
+//! and 4: confirm for sign and decrypt, approved when bit 5 is set); the rest
 //! is split at `0xFF` into chunks
 //! that alternate between bytes from the server (client side of Assuan) and bytes from
 //! gpg-agent (server side).
@@ -19,7 +20,8 @@ fuzz_target!(|data: &[u8]| {
     let keys = (first & 4 != 0).then(|| {
         vec!["0123456789ABCDEF0123456789ABCDEF01234567".to_owned(), "FEDCBA9876543210FEDCBA9876543210FEDCBA98".to_owned()]
     });
-    let policy = GpgPolicy { sign: first & 1 != 0, decrypt: first & 2 != 0, keys };
+    let approve = first & 32 != 0;
+    let policy = GpgPolicy { sign: first & 1 != 0, decrypt: first & 2 != 0, keys, confirm_sign: first & 8 != 0, confirm_decrypt: first & 16 != 0 };
 
     // The parsers on their own, line by line.
     for line in rest.split(|&b| b == b'\n') {
@@ -58,7 +60,13 @@ fuzz_target!(|data: &[u8]| {
         }
         while let Ok(Some(unit)) = framer.next_unit() {
             let before = session.state();
-            match session.client_unit(&unit) {
+            let mut action = session.client_unit(&unit);
+            // The core asks; on an approval it sends the same unit again.
+            if approve && matches!(action, Ok(UnitAction::NeedsApproval { .. })) {
+                action = session.client_unit_approved(&unit, true);
+                assert!(!matches!(action, Ok(UnitAction::NeedsApproval { .. })), "an approval is taken once");
+            }
+            match action {
                 Ok(UnitAction::Forward(forwarded)) => {
                     // Units are forwarded unchanged, but for HAVEKEY narrowed to listed keys.
                     let havekey = forwarded.get(..8).is_some_and(|start| start.eq_ignore_ascii_case(b"HAVEKEY "));
@@ -75,7 +83,9 @@ fuzz_target!(|data: &[u8]| {
                     }
                     break;
                 }
-                Ok(UnitAction::Reply(_) | UnitAction::Deny(_)) => framer.turn_ended(false),
+                Ok(UnitAction::Reply(_) | UnitAction::Deny(_) | UnitAction::NeedsApproval { .. }) => {
+                    framer.turn_ended(false)
+                }
                 Err(_) => return,
             }
         }

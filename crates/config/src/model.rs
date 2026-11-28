@@ -45,6 +45,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// The `confirm` in force for `rule`: its own, else its source's, else none.
+    pub fn token_confirm(&self, rule: &GitRule) -> TokenConfirm {
+        rule.confirm
+            .or_else(|| self.sources.get(&rule.source).and_then(|source| source.confirm))
+            .unwrap_or(TokenConfirm::NEVER)
+    }
+
     /// Every known_hosts file a server that follows known_hosts reads, without
     /// duplicates, in configuration order.
     pub fn known_hosts_files(&self) -> Vec<&std::path::Path> {
@@ -218,6 +225,60 @@ pub struct Source {
     /// and resolves the secret (or mints an App token) for every request. Only for kinds
     /// whose tokens the bridge caches ([`SourceKind::cached_by_bridge`]).
     pub cache: bool,
+    /// `confirm`: an approval dialog before a token of this source goes out, for every
+    /// rule that has no `confirm` of its own. `None`: no dialog.
+    pub confirm: Option<TokenConfirm>,
+}
+
+/// `confirm` of a source or a git rule: `"always"`, `"never"`, a duration, or
+/// `{ for = "<duration>", remember = "repo" | "owner" | "rule" }`.
+///
+/// Invariant after loading: `remember` other than [`Remember::Repo`] only with
+/// [`Confirm::Remember`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenConfirm {
+    /// When to ask, and for how long an approval holds.
+    pub confirm: Confirm,
+    /// What one approval covers; default [`Remember::Repo`].
+    pub remember: Remember,
+}
+
+impl TokenConfirm {
+    /// No dialog.
+    pub const NEVER: TokenConfirm = TokenConfirm { confirm: Confirm::Never, remember: Remember::Repo };
+
+    /// The configuration text: `"8h"`, or `{ for = "8h", remember = "owner" }`.
+    pub fn describe(self) -> String {
+        match (self.confirm, self.remember) {
+            (Confirm::Remember(_), remember) if remember != Remember::Repo => {
+                format!("{{ for = \"{}\", remember = \"{}\" }}", self.confirm.describe(), remember.as_str())
+            }
+            (confirm, _) => format!("\"{}\"", confirm.describe()),
+        }
+    }
+}
+
+/// What one approval of a git token covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Remember {
+    /// `"repo"`: the repository asked for (host and path).
+    Repo,
+    /// `"owner"`: every repository of that owner (host and first path segment) the rule
+    /// matches.
+    Owner,
+    /// `"rule"`: everything the rule matches.
+    Rule,
+}
+
+impl Remember {
+    /// The configuration word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Remember::Repo => "repo",
+            Remember::Owner => "owner",
+            Remember::Rule => "rule",
+        }
+    }
 }
 
 /// The kinds of source. TOML keys: `type` and `auth` select the variant.
@@ -339,6 +400,10 @@ pub struct Profile {
     pub ssh: Option<SshPolicy>,
     /// `gpg = ["sign", "decrypt"]`; absent: neither. Requires `[gpg]` if not empty.
     pub gpg: GpgPolicy,
+    /// `confirm` in the table form of `gpg`: the approval dialogs for signing and
+    /// decrypting. [`GpgPolicy::confirm_sign`] / `confirm_decrypt` mirror whether one is
+    /// needed, for the gpg worker.
+    pub gpg_confirm: GpgConfirm,
     /// `hops`; absent: [`Hops::default`].
     pub hops: Hops,
     /// `signing`; `Some(Signing::Ssh)` makes ctl set up ssh commit signing on servers.
@@ -353,8 +418,13 @@ impl Profile {
     pub fn unregistered() -> Profile {
         Profile {
             name: crate::UNREGISTERED_PROFILE.to_owned(),
-            ssh: Some(SshPolicy { keys: KeySelection::List(Vec::new()), confirm: Confirm::Always }),
+            ssh: Some(SshPolicy {
+                keys: KeySelection::List(Vec::new()),
+                confirm: Confirm::Always,
+                entry_confirm: Vec::new(),
+            }),
             gpg: GpgPolicy::default(),
+            gpg_confirm: GpgConfirm::default(),
             hops: Hops::NONE,
             signing: None,
             git: Vec::new(),
@@ -404,9 +474,56 @@ pub struct SshPolicy {
     /// `confirm`: whether signatures need the approval dialog. Absent: `"never"` in
     /// profiles of registered servers, `"always"` in `profile.unregistered`.
     pub confirm: Confirm,
+    /// The `confirm` of entries of `keys` written as tables (`{ key = …, confirm = … }`,
+    /// `{ upstream = …, confirm = … }`), in file order; each entry is also in `keys`.
+    pub entry_confirm: Vec<(KeyEntry, Confirm)>,
 }
 
-/// `confirm = "always" | "never" | "<duration>"`: the approval dialog for signatures.
+impl SshPolicy {
+    /// The `confirm` for the key `key_blob` that `upstream` lists: that of an entry
+    /// naming the key itself, else that of the upstream's entry, else [`SshPolicy::confirm`].
+    pub fn confirm_for(&self, upstream: &str, key_blob: &[u8]) -> Confirm {
+        let mut by_upstream = None;
+        let mut fingerprint = None;
+        for (entry, confirm) in &self.entry_confirm {
+            match entry {
+                KeyEntry::Key(wanted) => {
+                    let actual = fingerprint.get_or_insert_with(|| key_fingerprint(key_blob));
+                    if actual.as_ref() == Some(wanted) {
+                        return *confirm;
+                    }
+                }
+                KeyEntry::Upstream(name) if name == upstream && by_upstream.is_none() => {
+                    by_upstream = Some(*confirm);
+                }
+                KeyEntry::Upstream(_) => {}
+            }
+        }
+        by_upstream.unwrap_or(self.confirm)
+    }
+
+    /// The `confirm` written for `entry`, if it is a table.
+    pub fn entry_confirm(&self, entry: &KeyEntry) -> Option<Confirm> {
+        self.entry_confirm.iter().find(|(known, _)| known == entry).map(|(_, confirm)| *confirm)
+    }
+}
+
+/// `confirm` of `gpg`: one value for both operations, or `{ sign = …, decrypt = … }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpgConfirm {
+    /// Before `PKSIGN`.
+    pub sign: Confirm,
+    /// Before `PKDECRYPT`.
+    pub decrypt: Confirm,
+}
+
+impl Default for GpgConfirm {
+    fn default() -> Self {
+        GpgConfirm { sign: Confirm::Never, decrypt: Confirm::Never }
+    }
+}
+
+/// `confirm = "always" | "never" | "<duration>"`: the approval dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirm {
     /// `"never"`: no dialog.
@@ -515,17 +632,39 @@ pub struct Hops {
     pub git: bool,
     /// gpg extension from hops.
     pub gpg: bool,
+    /// `confirm`: whether an approval for the server also covers its hops.
+    pub confirm: HopConfirm,
+}
+
+/// `hops.confirm`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HopConfirm {
+    /// `"separate"`: requests from hops are approved and remembered apart.
+    #[default]
+    Separate,
+    /// `"shared"`: one approval covers the server and its hops.
+    Shared,
+}
+
+impl HopConfirm {
+    /// The configuration word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HopConfirm::Separate => "separate",
+            HopConfirm::Shared => "shared",
+        }
+    }
 }
 
 impl Hops {
     /// `{ ssh = false, git = false, gpg = false }`: the default of `profile.unregistered`.
-    pub const NONE: Hops = Hops { ssh: false, git: false, gpg: false };
+    pub const NONE: Hops = Hops { ssh: false, git: false, gpg: false, confirm: HopConfirm::Separate };
 }
 
 impl Default for Hops {
     /// `{ ssh = true, git = false, gpg = false }`, like plain ssh-agent forwarding.
     fn default() -> Self {
-        Self { ssh: true, git: false, gpg: false }
+        Self { ssh: true, git: false, gpg: false, confirm: HopConfirm::Separate }
     }
 }
 
@@ -552,6 +691,8 @@ pub struct GitRule {
     pub permissions: Permissions,
     /// `per`; default `repo`.
     pub per: TokenScope,
+    /// `confirm`: replaces the source's; `None` takes the source's.
+    pub confirm: Option<TokenConfirm>,
 }
 
 /// `[server.<name>]` (written by ctl).

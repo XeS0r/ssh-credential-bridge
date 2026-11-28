@@ -140,6 +140,53 @@ fn removal_hints_keep_single_keys_as_fingerprints() {
     assert_eq!(doc.to_text(), text);
 }
 
+/// `ssh.keys=` keeps the table (and its confirm) of entries that stay; removing an
+/// upstream sees table entries and its fix keeps the other entries' confirm.
+#[test]
+fn entry_tables_survive_ssh_keys_and_upstream_removal() {
+    let text = HAND.replace(
+        "ssh  = { keys = [\"yubikey\"] }",
+        "ssh  = { keys = [{ upstream = \"yubikey\", confirm = \"always\" }, \"fido\"] }",
+    );
+    let (dir, mut doc) = open(&text);
+    doc.set_profile("build", &setting("ssh.keys=fido,yubikey")).unwrap();
+    assert!(
+        doc.to_text()
+            .contains("ssh  = { keys = [\"fido\", { upstream = \"yubikey\", confirm = \"always\" }] }"),
+        "{}",
+        doc.to_text()
+    );
+    let config = valid(&dir, &doc);
+    let ssh = config.profiles["build"].ssh.as_ref().unwrap();
+    assert_eq!(ssh.entry_confirm(&KeyEntry::Upstream("yubikey".into())), Some(Confirm::Always));
+    match doc.remove_upstream("yubikey") {
+        Err(EditError::InUse { users, fixes, .. }) => {
+            assert_eq!(users, ["profile.build.ssh.keys"]);
+            assert_eq!(fixes, ["credential-bridge-ctl profile set build ssh.keys=fido"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    // The other way round: the fix names the table entry, and ssh.keys= keeps its confirm.
+    let text = HAND.replace(
+        "ssh  = { keys = [\"yubikey\"] }",
+        "ssh  = { keys = [\"fido\", { upstream = \"yubikey\", confirm = \"always\" }] }",
+    );
+    let (_dir, mut doc) = open(&text);
+    doc.set_add_to(None).unwrap();
+    match doc.remove_upstream("fido") {
+        Err(EditError::InUse { fixes, .. }) => {
+            assert_eq!(fixes, ["credential-bridge-ctl profile set build ssh.keys=yubikey"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    doc.set_profile("build", &setting("ssh.keys=yubikey")).unwrap();
+    assert!(
+        doc.to_text().contains("keys = [{ upstream = \"yubikey\", confirm = \"always\" }]"),
+        "{}",
+        doc.to_text()
+    );
+}
+
 #[test]
 fn upstreams_in_use_are_not_removed() {
     let (_dir, mut doc) = open(HAND);
@@ -391,7 +438,13 @@ fn unregistered_allows_only_ssh() {
 }
 
 fn rule() -> NewRule {
-    NewRule { url: String::new(), source: String::new(), permissions: Permissions::new(), per: None }
+    NewRule {
+        url: String::new(),
+        source: String::new(),
+        permissions: Permissions::new(),
+        per: None,
+        confirm: None,
+    }
 }
 
 #[test]
@@ -410,6 +463,7 @@ fn rules() {
         source: "app".into(),
         permissions: [("contents".to_owned(), Access::Read)].into(),
         per: Some(TokenScope::Owner),
+        confirm: None,
     };
     doc.add_rule("build", &owner, None).unwrap();
     let first = NewRule { url: "https://github.com/my-org/app".into(), source: "github".into(), ..rule() };
@@ -594,4 +648,157 @@ fn gpg_keys_use_the_table_form() {
     }
     let error = doc.set_profile("unregistered", &setting(&format!("gpg.keys={A}"))).unwrap_err().to_string();
     assert!(error.contains("allows only ssh.keys"), "{error}");
+}
+
+/// `ssh.confirm[ENTRY]` turns the entry into a table and back; the comment and the other
+/// entries stay as written.
+#[test]
+fn ssh_entry_confirm_is_set_and_removed() {
+    let fingerprint = KeyEntry::parse(&test_key(1)).unwrap().to_string();
+    let text = HAND.replace(
+        "ssh  = { keys = [\"yubikey\"] }       # only the card",
+        &format!("ssh  = {{ keys = [\"yubikey\", \"{} me@laptop\"] }}       # only the card", test_key(1)),
+    );
+    let (dir, mut doc) = open(&text);
+    doc.set_profile("build", &setting(&format!("ssh.confirm[{fingerprint}]=always"))).unwrap();
+    doc.set_profile("build", &setting("ssh.confirm[yubikey]=8h")).unwrap();
+    let written = doc.to_text();
+    assert!(
+        written.contains(&format!(
+            "ssh  = {{ keys = [{{ upstream = \"yubikey\", confirm = \"8h\" }}, {{ key = \"{} me@laptop\", confirm = \"always\" }}] }}       # only the card",
+            test_key(1)
+        )),
+        "{written}"
+    );
+    let config = valid(&dir, &doc);
+    let ssh = config.profiles["build"].ssh.as_ref().unwrap();
+    assert_eq!(ssh.entry_confirm(&KeyEntry::parse(&fingerprint).unwrap()), Some(Confirm::Always));
+    // Changing it keeps the table.
+    doc.set_profile("build", &setting("ssh.confirm[yubikey]=always")).unwrap();
+    assert!(doc.to_text().contains("{ upstream = \"yubikey\", confirm = \"always\" }"), "{}", doc.to_text());
+    doc.unset_entry_confirm("build", "yubikey").unwrap();
+    doc.unset_entry_confirm("build", &fingerprint).unwrap();
+    assert_eq!(doc.to_text(), text);
+    let error = doc.set_profile("build", &setting("ssh.confirm[fido]=always")).unwrap_err().to_string();
+    assert!(error.contains("is not an entry of profile.build.ssh.keys"), "{error}");
+    let error = doc.set_profile("dev", &setting("ssh.confirm[fido]=always")).unwrap_err().to_string();
+    assert!(error.contains("add it to ssh.keys first"), "{error}");
+    // A public key line holds `=`; only `]=` ends the entry.
+    let line = format!("ssh.confirm[{} me@laptop]=8h", test_key(1));
+    assert_eq!(setting(&line).entry(), Some(fingerprint.as_str()));
+    assert_eq!(
+        parse_unset("ssh.confirm[yubikey]").unwrap(),
+        (ProfileKey::SshConfirmEntry, Some("yubikey".into()))
+    );
+    assert_eq!(parse_unset("hops.confirm").unwrap(), (ProfileKey::HopsConfirm, None));
+    for (text, hint) in [
+        ("ssh.confirm[a b]=always", "not a public key line"),
+        ("ssh.confirm[fido]=soon", "a duration"),
+        ("ssh.confirm[fido", "KEY=VALUE"),
+        ("hops.confirm=together", "separate or shared"),
+        ("gpg.confirm.sign=sometimes", "a duration"),
+    ] {
+        let error = ProfileSetting::parse(text).unwrap_err().to_string();
+        assert!(error.contains(hint), "{text}: {error}");
+    }
+}
+
+/// `gpg.confirm` for both operations, `.sign` / `.decrypt` apart; unsetting goes back to
+/// the shortest form.
+#[test]
+fn gpg_confirm_forms() {
+    let text = HAND.replace("[profile.dev]\n", "[gpg]\n\n[profile.dev]\ngpg = [\"sign\", \"decrypt\"]\n");
+    let (dir, mut doc) = open(&text);
+    doc.set_profile("dev", &setting("gpg.confirm=8h")).unwrap();
+    assert!(
+        doc.to_text().contains("gpg = { allow = [\"sign\", \"decrypt\"], confirm = \"8h\" }"),
+        "{}",
+        doc.to_text()
+    );
+    doc.set_profile("dev", &setting("gpg.confirm.decrypt=always")).unwrap();
+    assert!(doc.to_text().contains("confirm = { sign = \"8h\", decrypt = \"always\" }"), "{}", doc.to_text());
+    let config = valid(&dir, &doc);
+    assert_eq!(config.profiles["dev"].gpg_confirm.decrypt, Confirm::Always);
+    doc.unset_profile("dev", ProfileKey::GpgConfirmSign).unwrap();
+    assert!(doc.to_text().contains("confirm = { decrypt = \"always\" }"), "{}", doc.to_text());
+    doc.unset_profile("dev", ProfileKey::GpgConfirmDecrypt).unwrap();
+    assert!(doc.to_text().contains("gpg = [\"sign\", \"decrypt\"]\n"), "{}", doc.to_text());
+    doc.set_profile("dev", &setting("gpg.confirm=always")).unwrap();
+    doc.unset_profile("dev", ProfileKey::GpgConfirmSign).unwrap();
+    assert!(
+        doc.to_text().contains("confirm = { decrypt = \"always\" }"),
+        "the other keeps it: {}",
+        doc.to_text()
+    );
+    doc.unset_profile("dev", ProfileKey::GpgConfirm).unwrap();
+    assert!(doc.to_text().contains("gpg = [\"sign\", \"decrypt\"]\n"), "{}", doc.to_text());
+
+    doc.set_profile("dev", &setting("hops.confirm=shared")).unwrap();
+    assert_eq!(valid(&dir, &doc).profiles["dev"].hops.confirm, crate::HopConfirm::Shared);
+    doc.set_profile("unregistered", &setting("hops.confirm=shared")).unwrap();
+    let error = doc.set_profile("unregistered", &setting("gpg.confirm=8h")).unwrap_err().to_string();
+    assert!(error.contains("allows only"), "{error}");
+}
+
+#[test]
+fn token_confirm_on_sources_and_rules() {
+    let (dir, mut doc) = open(HAND);
+    let confirm = |when: &str, remember: Option<&str>| ConfirmSetting::parse(when, remember).unwrap();
+    doc.set_source_confirm("github", Some(&confirm("1h", None))).unwrap();
+    assert!(doc.to_text().contains("auth = \"gh\"\nconfirm = \"1h\"\n"), "{}", doc.to_text());
+    doc.set_rule_confirm("build", "https://github.com/my-org/*", Some(&confirm("8h", Some("owner"))))
+        .unwrap();
+    assert!(
+        doc.to_text().contains("source = \"github\"\nconfirm = { for = \"8h\", remember = \"owner\" }\n"),
+        "{}",
+        doc.to_text()
+    );
+    let config = valid(&dir, &doc);
+    let rule = &config.profiles["build"].git[0];
+    assert_eq!(config.token_confirm(rule).remember, crate::Remember::Owner);
+    doc.set_rule_confirm("build", "https://github.com/my-org/*", None).unwrap();
+    doc.set_source_confirm("github", None).unwrap();
+    assert_eq!(doc.to_text(), HAND);
+    let mut new = rule_with("https://github.com/x/*", "github");
+    new.confirm = Some(confirm("always", Some("repo")));
+    doc.add_rule("dev", &new, None).unwrap();
+    assert!(
+        doc.to_text()
+            .contains("url = \"https://github.com/x/*\"\nsource = \"github\"\nconfirm = \"always\"\n")
+    );
+    assert!(matches!(doc.set_rule_confirm("dev", "https://nope/*", None), Err(EditError::NotFound { .. })));
+    for (when, remember, hint) in [
+        ("always", Some("owner"), "remembers nothing"),
+        ("soon", None, "a duration"),
+        ("8h", Some("org"), "repo, owner or rule"),
+    ] {
+        let error = ConfirmSetting::parse(when, remember).unwrap_err().to_string();
+        assert!(error.contains(hint), "{when} {remember:?}: {error}");
+    }
+}
+
+/// An entry listed twice (by hand) is not guessed at: setting or removing its confirm is
+/// refused with what to do.
+#[test]
+fn entry_confirm_refuses_duplicate_entries() {
+    let text = HAND.replace(
+        "ssh  = { keys = [\"yubikey\"] }",
+        "ssh  = { keys = [\"yubikey\", { upstream = \"yubikey\", confirm = \"8h\" }] }",
+    );
+    let (_dir, mut doc) = open(&text);
+    for result in [
+        doc.set_profile("build", &setting("ssh.confirm[yubikey]=always")),
+        doc.unset_entry_confirm("build", "yubikey"),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("yubikey is listed 2 times in profile.build.ssh.keys; keep one entry"),
+            "{error}"
+        );
+    }
+    assert_eq!(doc.to_text(), text);
+}
+
+fn rule_with(url: &str, source: &str) -> NewRule {
+    NewRule { url: url.into(), source: source.into(), ..rule() }
 }

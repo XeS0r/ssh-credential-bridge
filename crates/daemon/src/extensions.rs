@@ -6,7 +6,10 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use credential_bridge_config::{Config, GitRule, GitTarget, Source, SourceKind, VaultKind};
+use credential_bridge_config::{
+    Config, Confirm, GitRule, GitTarget, Remember, Source, SourceKind, VaultKind,
+};
+use credential_bridge_platform::approval::ApprovalKind;
 use credential_bridge_proto::credential::Credential;
 use credential_bridge_proto::ext::{GitAction, GitReply, GitRequest, GpgReply, GpgRequest};
 use credential_bridge_proto::ipc::git::{self, GitToken, SourceSpec, TokenRequest, TokenTarget};
@@ -261,6 +264,31 @@ fn sources_in_vault(config: &Config, vault: VaultKind) -> BTreeSet<String> {
         .collect()
 }
 
+/// What a token approval names and covers, as `remember` says: the repository, every
+/// repository of its owner the rule matches (with the rule, so another rule of the same
+/// source, perhaps with more rights, is asked for anew), or the rule; with the protocol
+/// (an approval over https never covers http) and the source (and its gh account), so
+/// that two sources for the same repositories are told apart.
+pub fn token_subject(rule: &GitRule, source: &Source, target: &GitTarget, remember: Remember) -> String {
+    let base = format!("{}://{}", target.protocol, target.host);
+    let what = match (remember, &target.path) {
+        (Remember::Rule, _) => format!("{} (rule)", rule.url.as_str()),
+        (Remember::Owner, Some(path)) => {
+            let owner = path.split('/').next().unwrap_or(path);
+            format!("{base}/{owner}/* (owner, rule {})", rule.url.as_str())
+        }
+        (Remember::Owner, None) => format!("{base} (owner, rule {})", rule.url.as_str()),
+        (Remember::Repo, Some(path)) => format!("{base}/{path}"),
+        (Remember::Repo, None) => base,
+    };
+    match &source.kind {
+        SourceKind::GithubGh { user: Some(user), .. } => {
+            format!("{what}, source {} (gh account {user})", source.name)
+        }
+        _ => format!("{what}, source {}", source.name),
+    }
+}
+
 /// The error for a worker that is not available.
 fn unavailable(kind: &str) -> WorkerError {
     WorkerError::new(WorkerErrorKind::Unavailable, format!("the {kind} worker is not available"))
@@ -280,7 +308,12 @@ pub fn is_configured_secret(config: &Config, reference: &str) -> bool {
 /// profile's rules, then asks the git worker (PAT, App, GitLab, Forgejo) or the vault
 /// worker (`gh`, `helper`). Audits the outcome (server, host, path, rule, source; never
 /// the token).
-pub async fn git_credential(core: &Core, ctx: &RequestContext<'_>, request: GitRequest) -> GitReply {
+pub async fn git_credential(
+    core: &Core,
+    ctx: &RequestContext<'_>,
+    process: Option<String>,
+    request: GitRequest,
+) -> GitReply {
     let target = GitTarget::parse_credential(&request.credential);
     // A rejected request is audited without the raw (server-supplied) path.
     let target_text = match &target {
@@ -318,6 +351,24 @@ pub async fn git_credential(core: &Core, ctx: &RequestContext<'_>, request: GitR
         audit(Some(rule), "failed: unknown source".to_owned());
         return GitReply::Failed(format!("source {} is not configured", rule.source));
     };
+    // `confirm`: asked before the source is used (also for a cached token), never for
+    // an `erase`, which hands nothing out.
+    let setting = ctx.config.token_confirm(rule);
+    if request.action == GitAction::Get && setting.confirm != Confirm::Never {
+        let subject = token_subject(rule, source, &target, setting.remember);
+        let allowed =
+            crate::approvals::ask_for(core, ctx, process, ApprovalKind::GitToken, subject, setting.confirm)
+                .await;
+        if !allowed {
+            audit(Some(rule), "denied: not approved".to_owned());
+            return GitReply::Denied("not approved on the machine with the bridge".to_owned());
+        }
+        if core.lock.is_locked() {
+            let reason = "proxy is locked";
+            audit(Some(rule), format!("denied: {reason}"));
+            return GitReply::Denied(reason.to_owned());
+        }
+    }
     match resolve_token(core, source, rule, &target, request.action, ctx.forgets).await {
         Ok(TokenOutcome::Token(token)) => {
             audit(Some(rule), format!("token from source {}", source.name));
@@ -376,7 +427,13 @@ impl GpgTunnel {
     /// Serves one gpg request: `Open` checks [`crate::policy::allows_gpg`], connects to
     /// the gpg-agent extra socket and hands the descriptor to the gpg worker; `Input` and
     /// `Close` are relayed. The tunnel is closed when the agent connection ends.
-    pub async fn handle(&mut self, core: &Core, ctx: &RequestContext<'_>, request: GpgRequest) -> GpgReply {
+    pub async fn handle(
+        &mut self,
+        core: &Core,
+        ctx: &RequestContext<'_>,
+        process: Option<String>,
+        request: GpgRequest,
+    ) -> GpgReply {
         let server = ctx.server_label();
         let audit = |command: &str, outcome: &'static str| {
             core.audit.record(&AuditEvent::Gpg {
@@ -423,13 +480,47 @@ impl GpgTunnel {
                 let Some((conn, generation)) = self.conn else {
                     return GpgReply::Failed("credential-bridge: the gpg tunnel is not open".to_owned());
                 };
-                match worker
-                    .request_if_running(
-                        generation,
-                        gpg::Request::Input { conn, data: SecretBytes::from_zeroizing(data) },
-                    )
-                    .await
-                {
+                let data = SecretBytes::from_zeroizing(data);
+                let input = |approved| gpg::Request::Input { conn, data: data.clone(), approved };
+                let mut answer = worker.request_if_running(generation, input(false)).await;
+                // `confirm` in gpg: the worker asks before PKSIGN / PKDECRYPT.
+                if let Ok(gpg::Response::Approval { operation, keygrip }) = &answer {
+                    let (kind, setting) = match operation {
+                        gpg::GpgOperation::Sign => (
+                            ApprovalKind::GpgSign,
+                            ctx.profile.map_or(Confirm::Never, |profile| profile.gpg_confirm.sign),
+                        ),
+                        gpg::GpgOperation::Decrypt => (
+                            ApprovalKind::GpgDecrypt,
+                            ctx.profile.map_or(Confirm::Never, |profile| profile.gpg_confirm.decrypt),
+                        ),
+                    };
+                    // `Never` here (the configuration changed meanwhile) still asks: the
+                    // worker was opened with a policy that wanted it.
+                    let setting = if setting == Confirm::Never { Confirm::Always } else { setting };
+                    // The worker names the key; without one there is nothing to approve
+                    // (an approval would cover any key).
+                    let allowed = match keygrip {
+                        Some(keygrip) => {
+                            let subject = format!("keygrip {keygrip}");
+                            crate::approvals::ask_for(core, ctx, process, kind, subject, setting).await
+                        }
+                        None => false,
+                    };
+                    if !allowed || core.lock.is_locked() {
+                        audit(operation.verb(), "denied");
+                        let text =
+                            format!("Forbidden <credential-bridge: {} not approved>", operation.verb());
+                        return GpgReply::Output(zeroize::Zeroizing::new(
+                            credential_bridge_gpg::assuan::err_line(
+                                credential_bridge_gpg::assuan::ERR_FORBIDDEN,
+                                &text,
+                            ),
+                        ));
+                    }
+                    answer = worker.request_if_running(generation, input(true)).await;
+                }
+                match answer {
                     Ok(gpg::Response::Output { data, command, denied }) => {
                         if let Some(verb) = command {
                             audit(&verb, if denied { "denied" } else { "allowed" });
@@ -481,6 +572,46 @@ async fn connect_gpg_agent(core: &Core) -> Result<OwnedFd, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An owner approval names its rule, so another rule of the same source is asked
+    /// for anew; the protocol is part of every subject, so https never covers http.
+    #[test]
+    fn token_subjects_name_rule_and_protocol() {
+        let config = Config::parse(
+            "version = 2\n[source.x]\ntype = \"helper\"\nhelper = \"manager\"\n[profile.p]\n\
+             [[profile.p.git]]\nurl = \"https://github.com/acme/public\"\nsource = \"x\"\n\
+             [[profile.p.git]]\nurl = \"https://github.com/acme/*\"\nsource = \"x\"\n\
+             [[profile.p.git]]\nurl = \"http://github.com/acme/*\"\nsource = \"x\"\n",
+            &credential_bridge_config::paths::Paths::from_vars(
+                &credential_bridge_config::paths::PathVars {
+                    home: Some("/home/u".into()),
+                    xdg_config_home: None,
+                    xdg_state_home: None,
+                },
+                credential_bridge_config::paths::TargetOs::Linux,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let rules = &config.profiles["p"].git;
+        let source = &config.sources["x"];
+        let target = |url: &str| GitTarget::parse_url(url).unwrap();
+        let public =
+            token_subject(&rules[0], source, &target("https://github.com/acme/public"), Remember::Owner);
+        let secret =
+            token_subject(&rules[1], source, &target("https://github.com/acme/secret"), Remember::Owner);
+        assert_eq!(
+            public,
+            "https://github.com/acme/* (owner, rule https://github.com/acme/public), source x"
+        );
+        assert_ne!(public, secret, "another rule of the same owner asks anew");
+        let https = token_subject(&rules[1], source, &target("https://github.com/acme/r"), Remember::Repo);
+        let http = token_subject(&rules[2], source, &target("http://github.com/acme/r"), Remember::Repo);
+        assert_eq!(https, "https://github.com/acme/r, source x");
+        assert_ne!(https, http, "https never covers http");
+        let rule = token_subject(&rules[1], source, &target("https://github.com/acme/r"), Remember::Rule);
+        assert_eq!(rule, "https://github.com/acme/* (rule), source x");
+    }
 
     /// A token is handed out as made only if nothing was forgotten since the request's
     /// lock check and its source is unchanged; a lock refuses it, and every case but the

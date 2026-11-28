@@ -489,10 +489,14 @@ server, every later forwarding bind; on one without, every accepted forwarding b
 comes from a host behind the server, which forwarded the agent again. Hop host keys come
 from the server and are never matched against `[server.*]`; they are only logged.
 
-`hops = { ssh, git, gpg }` in a profile says what hop requests may use: `ssh` makes the
-profile's keys visible and usable, `git` and `gpg` allow the extensions. Default when
-`hops` is absent: `{ ssh = true, git = false, gpg = false }`, which matches plain
-ssh-agent forwarding; in `profile.unregistered` all three are off.
+`hops = { ssh, git, gpg, confirm }` in a profile says what hop requests may use: `ssh`
+makes the profile's keys visible and usable, `git` and `gpg` allow the extensions.
+Default when `hops` is absent: `{ ssh = true, git = false, gpg = false }`, which matches
+plain ssh-agent forwarding; in `profile.unregistered` all three are off. `confirm` says
+whether an approval ([Approvals and locking](#approvals-and-locking)) given for the
+server also covers its hops: `"separate"` (the default) asks for hop requests apart,
+`"shared"` lets one approval cover both. The dialog always says where a request came
+from.
 
 ## Agent proxy and key mux
 
@@ -562,10 +566,12 @@ also for requests from a server:
 ## git tokens
 
 A **rule** in a profile maps a URL pattern to a **source** and, for minted tokens, the
-rights. The first matching rule wins. In a pattern, `*` is one path segment and a
-trailing `*` one or more; one `.git` suffix is stripped from pattern and request alike
-(a repository `a.git` is `a.git.git` in both) and the host must match exactly. A rule's
-host must equal its source's host.
+rights. The first matching rule wins. A source or a rule may require an approval dialog
+before a token goes out (`confirm`, see
+[Approvals and locking](#approvals-and-locking)). In a pattern, `*` is one path segment
+and a trailing `*` one or more; one `.git` suffix is stripped from pattern and request
+alike (a repository `a.git` is `a.git.git` in both) and the host must match exactly. A
+rule's host must equal its source's host.
 
 The protocol, host and path of a request come from the server and are not trusted. A
 request without protocol or host, or with a path that has an empty, `.` or `..` segment,
@@ -802,9 +808,12 @@ needed.
 4. With `gpg = { allow = [...], keys = [<keygrip>, …] }` only those keys exist for the
    server (`crates/gpg`, `keys.rs`): `SIGKEY`/`SETKEY` are forwarded only with a listed
    keygrip, and `PKSIGN`/`PKDECRYPT` only after gpg-agent accepted one in this
-   connection (`RESET` and a refused key clear it). `HAVEKEY` and `KEYINFO` for other
-   keys get gpg-agent's own `ERR 67108881 No secret key <GPG Agent>` without reaching
-   it, `HAVEKEY` with several keygrips asks only for the listed ones, and the answers of
+   connection (`RESET` and a refused key clear it). Other keys get gpg-agent's own
+   answers for a key it does not hold, without reaching it: `HAVEKEY`
+   `ERR 67108881 No secret key <GPG Agent>`, `KEYINFO`
+   `ERR 67108891 Not found <GPG Agent>` (checked with gpg-agent 2.4.8). `KEYINFO` is
+   judged by its first keygrip after the options, the one gpg-agent answers about,
+   `HAVEKEY` with several keygrips asks only for the listed ones, and the answers of
    `KEYINFO --list` and `HAVEKEY --list` are cut down to the listed keys. So `gpg -K` on
    the server shows only those keys. gpg-agent names keys by keygrip;
    `ctl profile set … gpg.keys=` also takes a fingerprint (of a primary key: the
@@ -813,6 +822,19 @@ needed.
    with the local `gpg --list-secret-keys --with-keygrip`, and writes keygrips.
    `ctl check` warns about keygrips no local secret key has, and names the command when
    one is a fingerprint.
+5. With `confirm` in `gpg` (see [Approvals and locking](#approvals-and-locking)) the
+   worker answers a `PKSIGN` or `PKDECRYPT` that the filter allows with `Approval`
+   (operation, selected keygrip) instead of forwarding it; the core asks, then sends the
+   unit again as `Input { approved: true }`, or answers the server with
+   `ERR 67109115 Forbidden <credential-bridge: … not approved>`. The worker takes
+   `approved` only for the unit right after its `Approval` and only for the same
+   operation, so an approval cannot be carried over to another command. An approval
+   always names the key: a `PKSIGN`/`PKDECRYPT` that needs one without a key selected in
+   the connection is refused (`… needs a key selected with SIGKEY or SETKEY first`), and
+   `SIGKEY`/`SETKEY` with anything but exactly one keygrip are refused for every profile
+   (`… needs exactly one keygrip`): gpg-agent takes the first word and ignores the rest,
+   which would select a key the bridge cannot name. gpg itself always sends the keygrip
+   alone.
 
 On the server, gpg looks for its agent at a fixed path per account. With
 `agent-program <path>/credential-bridge-remote` in `gpg.conf`, gpg starts the shim
@@ -830,27 +852,65 @@ environment (someone else in a shared account, a session without forwarding) get
 
 Agents such as 1Password approve per requesting application. Behind the proxy that is
 always `credential-bridged`, so their approval would cover everything that comes through
-the proxy. The proxy therefore offers its own approvals for ssh signatures.
+the proxy. The proxy therefore offers its own approvals, for ssh signatures, git tokens
+and gpg operations.
 
-- **`confirm`** in a profile: `"never"` (the default, except in `profile.unregistered`),
-  `"always"` (a dialog for every signature, nothing remembered) or a duration such as
-  `"8h"` (a dialog, the answer remembered that long). The dialog appears for each
-  forwarded sign request (askpass helper on Linux, `osascript` on macOS) naming the
-  server (from the bind), whether the request comes from the server itself or from a hop
-  behind it, the key and the local process (from `SO_PEERCRED` / `LOCAL_PEERPID`). For
-  forwarded requests the local process is always your `ssh` client; the process on the
-  server cannot be known. An askpass helper allows, as in OpenSSH, only if it exits with
-  status 0 and answers nothing or `yes` (any case); helpers that ignore
+- **`confirm`** takes `"never"`, `"always"` (a dialog every time, nothing remembered) or
+  a duration such as `"8h"` (a dialog, the answer remembered that long). Where it goes:
+
+  | What               | Where                                                                                                                                                     | Default                                          |
+  | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
+  | ssh signature      | `ssh.confirm` for the profile; an entry of `ssh.keys` written as `{ key = "SHA256:…", confirm = … }` or `{ upstream = "fido", confirm = … }` for its keys | `"never"` (`"always"` in `profile.unregistered`) |
+  | git token          | `confirm` of a `[source.*]` for every rule that uses it; `confirm` of a `[[profile.*.git]]` rule instead (also `"never"`)                                 | `"never"`                                        |
+  | gpg sign / decrypt | `gpg = { …, confirm = "8h" }` for both, or `confirm = { sign = "never", decrypt = "always" }`                                                             | `"never"`                                        |
+
+  For an ssh key, an entry naming the key itself wins over the entry of its upstream,
+  which wins over `ssh.confirm`. With `keys = "all"` only `ssh.confirm` applies.
+
+- **The dialog** (askpass helper on Linux, `osascript` on macOS) names what is asked
+  ("Allow an ssh signature?", "Allow a git token?", "Allow a gpg signature?", "Allow a
+  gpg decryption?"), the server (from the bind), whether the request comes from the
+  server itself or from a hop behind it, the key or the repository with its source, and
+  the local process (from `SO_PEERCRED` / `LOCAL_PEERPID`). For forwarded requests the
+  local process is always your `ssh` client; the process on the server cannot be known.
+  Names from the server or an agent are shown on one line each, at most 200 characters,
+  so they cannot fake further lines. An askpass helper allows, as in OpenSSH, only if it
+  exits with status 0 and answers nothing or `yes` (any case); helpers that ignore
   `SSH_ASKPASS_PROMPT=confirm` (such as `x11-ssh-askpass`) show a passphrase box, and
-  anything else typed there denies. The answer is never logged.
-- **Remembering.** An approval is remembered for that combination (server, key, process,
-  hop or not) for the given time; a denial or a dialog error is not. An unregistered
-  host is told apart by its host key, so its approvals are remembered for that host key
-  only. Connections without a server bind all look the same; they get no keys, and an
-  approval would never be remembered for them. Concurrent requests for the same
-  combination wait for one answer. `ssh-add -x`, and a reload (`SIGHUP`, ctl) that
-  changes a profile or a server, forget all answers, including one given in a dialog
-  that was open at that moment.
+  anything else typed there denies. The answer is never logged. No answer within 60
+  seconds, no dialog program or a failing one count as a denial; the request on the
+  server waits until then.
+- **Git tokens** are asked for before the source is used, also when the git worker has
+  the token cached, so a denial never reaches a vault. A git token's `confirm` can be a
+  table that also says what an approval covers:
+  `confirm = { for = "8h", remember = "repo" | "owner" | "rule" }`; the string form
+  `confirm = "8h"` remembers per repository. `"owner"` covers every repository of that
+  owner (the first path segment) the rule matches, and only through that rule: another
+  rule of the same source, perhaps with more rights, asks anew. `"rule"` covers
+  everything the rule matches. The protocol is part of every approval, so one given over
+  https never covers a request over http. The dialog shows what an approval covers, e.g.
+  `https://github.com/acme/* (owner, rule https://github.com/acme/*), source my-org`.
+  `remember` with `"always"` or `"never"` is a configuration error: nothing is
+  remembered there. A rule's `confirm` replaces the source's as a whole.
+- **gpg** is asked for in the core: the gpg worker (sandboxed, no dialog) answers a
+  `PKSIGN` or `PKDECRYPT` that needs approval with `Approval` (operation and the key
+  selected with `SIGKEY`/`SETKEY`) instead of forwarding it; the core shows the dialog
+  and sends the unit again marked approved, or answers the server with
+  `ERR 67109115 Forbidden <credential-bridge: PKSIGN not approved>`. The pinentry of
+  gpg-agent (passphrase, card PIN or touch) comes on top, on your machine.
+- **Remembering.** An approval is remembered for its combination for the given time; a
+  denial or a dialog error is not. The combination is: ssh — server, key, process; git —
+  server, protocol with repository / owner and rule / rule pattern, the source (and its
+  gh account), process; gpg — server, operation, key, process. In addition whether the
+  request came from a hop, as `hops.confirm` says: `"separate"` (the default) remembers
+  requests from hops apart, so an approval for the server does not cover a host behind
+  it; `"shared"` lets one approval cover both, and the dialog then says so ("for this
+  server and the hosts behind it"). An unregistered host is told apart by its host key,
+  so its approvals are remembered for that host key only. Connections without a server
+  bind all look the same; an approval is never remembered for them. Concurrent requests
+  for the same combination wait for one answer. `ssh-add -x`, and a reload (`SIGHUP`,
+  ctl) that changes a profile, a source or a server, forget all answers, including one
+  given in a dialog that was open at that moment.
 - **`ssh-add -x` / `-X`** lock and unlock the proxy itself, and with it all upstreams;
   the lock also drops every git token cached in the git worker. While locked, key lists
   are empty on both sockets (and `ctl server keys` and `ctl server token` say the proxy
@@ -953,11 +1013,12 @@ sections, as `ctl <group> <verb> [name] [options]` with the verbs `add`, `list`,
 
 ```text
 init [--yes] [--force]    check [NAME…|--all]    log [-f]    completions SHELL
+access [SERVER…] [--list | --by server|key|source | --json] [--offline]
 config show | path | check | edit
 agent add | list | set | remove
-source add github|gitlab|forgejo|gitea|helper | list | show | test | remove
+source add github|gitlab|forgejo|gitea|helper | list | show | test | set | remove
        (source add github NAME --auth app --create: a new GitHub App)
-profile add | list | show | set | remove     profile rule add | list | remove
+profile add | list | show | set | remove     profile rule add | list | set | remove
 server add | list | show | set | remove | uninstall | ssh-config | keys | token
 vault list | show | setup | forget | unlock | lock
 gpg setup | set | remove
@@ -1131,12 +1192,31 @@ $ credential-bridge-ctl log -f
   comment of exactly one key the agents hold (asked from the daemon) written as its
   fingerprint; `ssh.confirm=always|never|8h`, `hops.ssh|git|gpg=true|false`,
   `signing=ssh`, `gpg=sign,decrypt|none`, `gpg.keys=…` with keygrips, fingerprints, key
-  IDs or e-mail addresses, written as keygrips in `gpg = { allow, keys }`) and
-  `--unset KEY`; `source set NAME --user LOGIN|--no-user` changes the account of a gh
-  source; `profile.unregistered` takes only `ssh.keys`, `ssh.confirm` and `hops.ssh`,
-  and loosening it prints the warnings of `check`. `source add` takes secrets only as
-  references (`op://`, `bw://`, `keepassxc://`, `pass://`, `cmd:` …); anything else is
-  refused without repeating the value, which may be the secret itself.
+  IDs or e-mail addresses, written as keygrips in `gpg = { allow, keys }`,
+  `gpg.confirm=…`, `gpg.confirm.sign=…`, `gpg.confirm.decrypt=…`,
+  `hops.confirm=separate|shared`, and `ssh.confirm[ENTRY]=…` for one entry of
+  `ssh.keys`, which takes the same forms as `ssh.keys` and turns the entry into
+  `{ key|upstream = …, confirm = … }`) and `--unset KEY` (`--unset 'ssh.confirm[ENTRY]'`
+  turns the entry back into a string); `source set NAME --user LOGIN|--no-user` changes
+  the account of a gh source and `--confirm VALUE|--no-confirm` its approval;
+  `profile rule add … --confirm VALUE [--remember repo|owner|rule]` and
+  `profile rule set PROFILE URL --confirm …|--no-confirm [--remember …]` that of a rule;
+  `profile.unregistered` takes only `ssh.keys`, `ssh.confirm`, `ssh.confirm[ENTRY]`,
+  `hops.ssh` and `hops.confirm`, and loosening it prints the warnings of `check`.
+  `source add` takes secrets only as references (`op://`, `bw://`, `keepassxc://`,
+  `pass://`, `cmd:` …); anything else is refused without repeating the value, which may
+  be the secret itself.
+- **`access`** shows what each server may use, worked out from the configuration: per
+  server (and for hosts without an entry) its ssh keys, git rules with their source (gh
+  account, vault reference, App), gpg operations and keys, hops and signing, each with
+  its approval rule (`confirm`, for tokens with what an approval covers). While the
+  daemon runs, the ssh keys are those it would show the server now (control request
+  `Keys` per server), each with the `confirm` of the entry that lets it through;
+  `--offline` or a daemon that does not answer shows the configured entries. A tree per
+  server by default; `--by key` (ssh keys and gpg keygrips → servers), `--by source`
+  (token sources → servers and rules), `--list` (one line per grant) and `--json` (the
+  same grants as objects). It never shows a secret: sources appear by kind and
+  reference.
 - **`config show`** prints the effective configuration as TOML that loads to the same
   result, built-in values (default sockets, `confirm`, `hops`, `api_url`,
   `profile.unregistered`) marked `# built in`. **`config edit`** opens a copy in the
@@ -1375,9 +1455,10 @@ type = "github"
 auth = "gh"
 
 [source.github-work]                       # a second gh account
-type = "github"
-auth = "gh"
-user = "my-work-login"                     # this one, whichever account gh has active
+type    = "github"
+auth    = "gh"
+user    = "my-work-login"                  # this one, whichever account gh has active
+confirm = "1h"                             # a dialog before its tokens go out, per repository
 
 [source.github-ci]
 type  = "github"
@@ -1399,15 +1480,19 @@ token = "bw://gitlab-team/token"
 
 # ── Profiles: what a server may do ───────────────────────────────────
 [profile.build]
-# every key of upstream yubikey, plus one single key (ssh-add -l shows it)
-ssh  = { keys = ["yubikey", "SHA256:mVPwvezndPv/ARoIadVY98vAC0g+P/5633yTC4d/wXE"] }
-gpg  = ["sign"]                            # sign yes, decrypt no
-hops = { ssh = true, git = false, gpg = false }
+# every key of upstream yubikey, plus one single key (ssh-add -l shows it) that needs
+# a dialog for every signature
+ssh  = { keys = ["yubikey", { key = "SHA256:mVPwvezndPv/ARoIadVY98vAC0g+P/5633yTC4d/wXE", confirm = "always" }] }
+# sign with this key only; decrypting needs a dialog each time
+gpg  = { allow = ["sign", "decrypt"], keys = ["0123456789ABCDEF0123456789ABCDEF01234567"],
+         confirm = { sign = "never", decrypt = "always" } }
+hops = { ssh = true, git = false, gpg = false, confirm = "separate" }
 
 [[profile.build.git]]
 url         = "https://github.com/my-org/*"
 source      = "my-org"
 permissions = { contents = "write" }       # per = "repo" is the default
+confirm     = { for = "8h", remember = "owner" }   # one dialog covers all of my-org
 
 [[profile.build.git]]
 url    = "https://gitlab.example.com/team/*"

@@ -835,14 +835,23 @@ pub(crate) fn profile_text(config: &Config, profile: &Profile) -> String {
                 KeySelection::All if config.agent.is_none() => "all keys (no [agent]: none)".to_owned(),
                 keys => keys.describe(),
             };
-            match policy.confirm {
+            let mut text = match policy.confirm {
                 Confirm::Remember(duration) => format!(
                     "{keys}, confirm each use (remembered {})",
                     credential_bridge_config::duration::format_duration(duration)
                 ),
                 Confirm::Always => format!("{keys}, confirm every signature"),
                 Confirm::Never => keys,
+            };
+            if !policy.entry_confirm.is_empty() {
+                let entries: Vec<String> = policy
+                    .entry_confirm
+                    .iter()
+                    .map(|(entry, confirm)| format!("{entry} confirm {}", confirm.describe()))
+                    .collect();
+                text.push_str(&format!("; {}", entries.join(", ")));
             }
+            text
         }
     };
     out.push_str(&format!("ssh         {ssh}\n"));
@@ -852,16 +861,35 @@ pub(crate) fn profile_text(config: &Config, profile: &Profile) -> String {
         (false, true) => "decrypt",
         (true, true) => "sign, decrypt",
     };
-    match &profile.gpg.keys {
-        Some(keys) if gpg != "no" => out.push_str(&format!("gpg         {gpg}, keys {}\n", keys.join(", "))),
-        _ => out.push_str(&format!("gpg         {gpg}\n")),
+    let mut gpg = gpg.to_owned();
+    if let Some(keys) = profile.gpg.keys.as_ref().filter(|_| gpg != "no") {
+        gpg.push_str(&format!(", keys {}", keys.join(", ")));
     }
+    // Only the operations the profile allows; the others are refused anyway.
+    let confirm = profile.gpg_confirm;
+    let asked: Vec<String> =
+        [("sign", profile.gpg.sign, confirm.sign), ("decrypt", profile.gpg.decrypt, confirm.decrypt)]
+            .into_iter()
+            .filter(|(_, allowed, _)| *allowed)
+            .map(|(operation, _, confirm)| format!("{operation} {}", confirm.describe()))
+            .collect();
+    let any = (profile.gpg.sign && confirm.sign != Confirm::Never)
+        || (profile.gpg.decrypt && confirm.decrypt != Confirm::Never);
+    if any {
+        gpg.push_str(&format!("; confirm {}", asked.join(", ")));
+    }
+    out.push_str(&format!("gpg         {gpg}\n"));
     let hops: Vec<&str> = [("ssh", profile.hops.ssh), ("git", profile.hops.git), ("gpg", profile.hops.gpg)]
         .into_iter()
         .filter_map(|(name, on)| on.then_some(name))
         .collect();
+    let shared = if profile.hops.confirm == credential_bridge_config::HopConfirm::Shared && !hops.is_empty() {
+        "; approvals shared with the server"
+    } else {
+        ""
+    };
     out.push_str(&format!(
-        "hops        {}\n",
+        "hops        {}{shared}\n",
         if hops.is_empty() { "nothing".to_owned() } else { hops.join(", ") }
     ));
     if profile.signing == Some(Signing::Ssh) {
@@ -886,6 +914,10 @@ pub(crate) fn profile_text(config: &Config, profile: &Profile) -> String {
         }
         if source.is_some_and(|source| matches!(source.kind, SourceKind::GithubApp { .. })) {
             line.push_str(&format!(" per {}", rule.per));
+        }
+        let confirm = config.token_confirm(rule);
+        if confirm.confirm != Confirm::Never {
+            line.push_str(&format!(" confirm {}", confirm.describe()));
         }
         out.push_str(&line);
         out.push('\n');
@@ -1083,6 +1115,27 @@ mod tests {
     use super::*;
     use crate::commands::test_support::{FakeShell, context, test_key, write_config};
     use crate::remote::KnownHostsMatch;
+
+    /// The confirm of gpg operations the profile does not allow is not shown.
+    #[test]
+    fn profile_text_shows_confirm_of_allowed_gpg_operations_only() {
+        let (_dir, ctx) = context();
+        let config = Config::parse(
+            "version = 2\n[gpg]\n[profile.s]\ngpg = { allow = [\"sign\"], confirm = \"8h\" }\n\
+             [profile.d]\ngpg = { allow = [\"decrypt\"], confirm = { sign = \"always\" } }\n\
+             [server.a]\nknown_host = \"a\"\nprofile = \"d\"\n[server.b]\nknown_host = \"b\"\nprofile = \"s\"\n",
+            &ctx.paths,
+        )
+        .unwrap();
+        let sign = profile_text(&config, &config.profiles["s"]);
+        assert!(sign.contains("gpg         sign; confirm sign 8h\n"), "{sign}");
+        let decrypt = profile_text(&config, &config.profiles["d"]);
+        assert!(decrypt.contains("gpg         decrypt\n"), "a confirm only for sign is not shown: {decrypt}");
+        let grants = crate::commands::access::grants(&config, &[], &mut |_| None);
+        let gpg: Vec<&str> =
+            grants.iter().filter(|grant| grant.area == "gpg").map(|grant| grant.confirm.as_str()).collect();
+        assert_eq!(gpg, ["never", "8h"], "access: d (decrypt never), s (sign 8h)");
+    }
 
     /// `server show` and `profile show` name upstreams and single keys.
     #[test]

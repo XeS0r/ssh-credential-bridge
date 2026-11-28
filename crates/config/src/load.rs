@@ -17,9 +17,9 @@ use crate::error::{ConfigError, Problem};
 use crate::key_entry::KeyEntry;
 use crate::known_hosts;
 use crate::model::{
-    AgentConfig, Config, Confirm, DaemonConfig, GitRule, GpgConfig, Hops, KeepassxcConfig, KeySelection,
-    KnownHost, Profile, Server, ServerKeys, Signing, SocketSpec, Source, SourceKind, SshPolicy, Upstream,
-    VaultConfig,
+    AgentConfig, Config, Confirm, DaemonConfig, GitRule, GpgConfig, GpgConfirm, HopConfirm, Hops,
+    KeepassxcConfig, KeySelection, KnownHost, Profile, Remember, Server, ServerKeys, Signing, SocketSpec,
+    Source, SourceKind, SshPolicy, TokenConfirm, Upstream, VaultConfig,
 };
 use crate::paths::Paths;
 use crate::pattern::UrlPattern;
@@ -286,6 +286,7 @@ struct RawSource {
     helper: Option<String>,
     cache: Option<bool>,
     user: Option<String>,
+    confirm: Option<toml::Value>,
 }
 
 impl RawSource {
@@ -327,6 +328,15 @@ struct RawProfile {
 struct RawGpgTable {
     allow: Option<Vec<String>>,
     keys: Option<Vec<String>>,
+    confirm: Option<toml::Value>,
+}
+
+/// `gpg.confirm` per operation: `{ sign = "never", decrypt = "always" }`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGpgConfirm {
+    sign: Option<String>,
+    decrypt: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -340,7 +350,26 @@ struct RawSsh {
 #[serde(untagged)]
 enum RawKeys {
     Word(String),
-    List(Vec<String>),
+    List(Vec<toml::Value>),
+}
+
+/// An entry of `ssh.keys` written as a table: `{ key = "SHA256:…", confirm = "always" }`
+/// or `{ upstream = "fido", confirm = "8h" }`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKeyTable {
+    key: Option<String>,
+    upstream: Option<String>,
+    confirm: Option<String>,
+}
+
+/// The table form of a token `confirm`: `{ for = "8h", remember = "owner" }`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTokenConfirm {
+    #[serde(rename = "for")]
+    duration: Option<String>,
+    remember: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -349,6 +378,7 @@ struct RawHops {
     ssh: Option<bool>,
     git: Option<bool>,
     gpg: Option<bool>,
+    confirm: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,6 +390,7 @@ struct RawRule {
     permissions: Permissions,
     #[serde(default)]
     per: TokenScope,
+    confirm: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,11 +445,15 @@ impl Converter<'_> {
             },
         };
         let mut sources = BTreeMap::new();
-        for (name, raw) in raw.source {
+        for (name, mut raw) in raw.source {
             let cache = raw.cache.unwrap_or(true);
+            let confirm = raw
+                .confirm
+                .take()
+                .and_then(|value| self.token_confirm(&format!("source.{name}.confirm"), value));
             match self.source(&name, raw) {
                 Some(kind) => {
-                    sources.insert(name.clone(), Source { name, kind, cache });
+                    sources.insert(name.clone(), Source { name, kind, cache, confirm });
                 }
                 None => {
                     self.broken_sources.insert(name);
@@ -442,6 +477,7 @@ impl Converter<'_> {
             name: String::new(),
             ssh: None,
             gpg: GpgPolicy::default(),
+            gpg_confirm: GpgConfirm::default(),
             hops: Hops::default(),
             signing: None,
             git: Vec::new(),
@@ -634,14 +670,14 @@ impl Converter<'_> {
 
     /// `gpg`: the operations, and with the table form the keygrips (upper case, each
     /// once).
-    fn gpg(&mut self, loc: &str, raw: Option<toml::Value>) -> GpgPolicy {
-        let (allow, keys, at) = match raw {
-            None => (Vec::new(), None, format!("{loc}.gpg")),
+    fn gpg(&mut self, loc: &str, raw: Option<toml::Value>) -> (GpgPolicy, GpgConfirm) {
+        let (allow, keys, confirm, at) = match raw {
+            None => (Vec::new(), None, None, format!("{loc}.gpg")),
             Some(value @ toml::Value::Array(_)) => match value.try_into::<Vec<String>>() {
-                Ok(allow) => (allow, None, format!("{loc}.gpg")),
+                Ok(allow) => (allow, None, None, format!("{loc}.gpg")),
                 Err(_) => {
                     self.problem(format!("{loc}.gpg"), "gpg must be a list of \"sign\" and \"decrypt\"");
-                    return GpgPolicy::default();
+                    return (GpgPolicy::default(), GpgConfirm::default());
                 }
             },
             Some(value @ toml::Value::Table(_)) => {
@@ -649,7 +685,7 @@ impl Converter<'_> {
                     Ok(table) => table,
                     Err(error) => {
                         self.problem(format!("{loc}.gpg"), error.message().to_owned());
-                        return GpgPolicy::default();
+                        return (GpgPolicy::default(), GpgConfirm::default());
                     }
                 };
                 if table.allow.is_none() {
@@ -658,14 +694,14 @@ impl Converter<'_> {
                         "gpg needs allow: [\"sign\"], [\"decrypt\"] or both",
                     );
                 }
-                (table.allow.unwrap_or_default(), table.keys, format!("{loc}.gpg.allow"))
+                (table.allow.unwrap_or_default(), table.keys, table.confirm, format!("{loc}.gpg.allow"))
             }
             Some(_) => {
                 self.problem(
                     format!("{loc}.gpg"),
                     "gpg must be [\"sign\", \"decrypt\"] or { allow = [...], keys = [...] }",
                 );
-                return GpgPolicy::default();
+                return (GpgPolicy::default(), GpgConfirm::default());
             }
         };
         let mut gpg = GpgPolicy::default();
@@ -703,7 +739,168 @@ impl Converter<'_> {
             }
             gpg.keys = Some(keygrips);
         }
-        gpg
+        let gpg_confirm = confirm.map_or_else(GpgConfirm::default, |value| self.gpg_confirm(loc, value));
+        gpg.confirm_sign = gpg.sign && gpg_confirm.sign != Confirm::Never;
+        gpg.confirm_decrypt = gpg.decrypt && gpg_confirm.decrypt != Confirm::Never;
+        (gpg, gpg_confirm)
+    }
+
+    /// `gpg.confirm`: one value for both operations, or `{ sign, decrypt }` (a missing
+    /// one is `"never"`).
+    fn gpg_confirm(&mut self, loc: &str, value: toml::Value) -> GpgConfirm {
+        let at = format!("{loc}.gpg.confirm");
+        match value {
+            toml::Value::String(text) => {
+                let confirm = self.confirm(&at, &text, Confirm::Never);
+                GpgConfirm { sign: confirm, decrypt: confirm }
+            }
+            value @ toml::Value::Table(_) => match value.try_into::<RawGpgConfirm>() {
+                Ok(raw) => GpgConfirm {
+                    sign: raw.sign.map_or(Confirm::Never, |text| {
+                        self.confirm(&format!("{at}.sign"), &text, Confirm::Never)
+                    }),
+                    decrypt: raw.decrypt.map_or(Confirm::Never, |text| {
+                        self.confirm(&format!("{at}.decrypt"), &text, Confirm::Never)
+                    }),
+                },
+                Err(error) => {
+                    self.problem(at, error.message().to_owned());
+                    GpgConfirm::default()
+                }
+            },
+            _ => {
+                self.problem(
+                    at,
+                    "confirm must be \"always\", \"never\", a duration, or { sign = …, decrypt = … }",
+                );
+                GpgConfirm::default()
+            }
+        }
+    }
+
+    /// A token `confirm` of a source or rule at `at`; `None` after recording a problem.
+    fn token_confirm(&mut self, at: &str, value: toml::Value) -> Option<TokenConfirm> {
+        match value {
+            toml::Value::String(text) => {
+                let before = self.problems.len();
+                let confirm = self.confirm(at, &text, Confirm::Never);
+                (self.problems.len() == before).then_some(TokenConfirm { confirm, remember: Remember::Repo })
+            }
+            value @ toml::Value::Table(_) => {
+                let raw: RawTokenConfirm = match value.try_into() {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        self.problem(at, error.message().to_owned());
+                        return None;
+                    }
+                };
+                let remember = match raw.remember.as_deref() {
+                    None | Some("repo") => Remember::Repo,
+                    Some("owner") => Remember::Owner,
+                    Some("rule") => Remember::Rule,
+                    Some(other) => {
+                        self.problem(
+                            format!("{at}.remember"),
+                            format!("unknown remember {other:?}: expected \"repo\", \"owner\" or \"rule\""),
+                        );
+                        return None;
+                    }
+                };
+                let Some(text) = raw.duration else {
+                    self.problem(
+                        format!("{at}.for"),
+                        "confirm needs for: how long an approval holds, e.g. \"8h\"",
+                    );
+                    return None;
+                };
+                let before = self.problems.len();
+                let confirm = self.confirm(&format!("{at}.for"), &text, Confirm::Never);
+                if self.problems.len() != before {
+                    return None;
+                }
+                if !matches!(confirm, Confirm::Remember(_)) {
+                    self.problem(
+                        format!("{at}.for"),
+                        format!(
+                            "for = {text:?} remembers nothing, so remember has no meaning: write confirm = \"{text}\""
+                        ),
+                    );
+                    return None;
+                }
+                Some(TokenConfirm { confirm, remember })
+            }
+            _ => {
+                self.problem(
+                    at,
+                    "confirm must be \"always\", \"never\", a duration, or { for = …, remember = … }",
+                );
+                None
+            }
+        }
+    }
+
+    /// One entry of `ssh.keys` at `at`: a string, or a table with `key` or `upstream`
+    /// and an optional `confirm`. `None` after recording a problem.
+    fn key_item(&mut self, at: &str, value: toml::Value) -> Option<(KeyEntry, Option<Confirm>)> {
+        match value {
+            toml::Value::String(text) => match KeyEntry::parse(&text) {
+                Ok(entry) => Some((entry, None)),
+                Err(message) => {
+                    self.problem(at, message);
+                    None
+                }
+            },
+            value @ toml::Value::Table(_) => {
+                let raw: RawKeyTable = match value.try_into() {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        self.problem(at, error.message().to_owned());
+                        return None;
+                    }
+                };
+                let entry = match (raw.key, raw.upstream) {
+                    (Some(key), None) => match KeyEntry::parse(&key) {
+                        Ok(entry @ KeyEntry::Key(_)) => entry,
+                        Ok(KeyEntry::Upstream(_)) => {
+                            self.problem(
+                                format!("{at}.key"),
+                                format!("{key:?} is no SHA256 fingerprint or public key line; an upstream goes in upstream ="),
+                            );
+                            return None;
+                        }
+                        Err(message) => {
+                            self.problem(format!("{at}.key"), message);
+                            return None;
+                        }
+                    },
+                    // As in the string form: trimmed, and no fingerprint or key line.
+                    (None, Some(upstream)) => match KeyEntry::parse(&upstream) {
+                        Ok(entry @ KeyEntry::Upstream(_)) => entry,
+                        _ => {
+                            self.problem(
+                                format!("{at}.upstream"),
+                                format!("{upstream:?} is no upstream name; a single key goes in key ="),
+                            );
+                            return None;
+                        }
+                    },
+                    _ => {
+                        self.problem(
+                            at,
+                            "a keys entry needs exactly one of key = \"SHA256:…\" and upstream = \"NAME\"",
+                        );
+                        return None;
+                    }
+                };
+                let confirm =
+                    raw.confirm.map(|text| self.confirm(&format!("{at}.confirm"), &text, Confirm::Never));
+                Some((entry, confirm))
+            }
+            _ => {
+                self.problem(at, "a keys entry is a string or { key|upstream = …, confirm = … }");
+                None
+            }
+        }
     }
 
     /// The profile `name`; what `raw` leaves out comes from `defaults` (`ssh`, `hops`,
@@ -714,6 +911,7 @@ impl Converter<'_> {
         let ssh = match raw.ssh {
             None => defaults.ssh.clone(),
             Some(ssh) => {
+                let mut entry_confirm: Vec<(KeyEntry, Confirm)> = Vec::new();
                 let keys = match ssh.keys {
                     Some(RawKeys::Word(word)) if word == "all" => KeySelection::All,
                     Some(RawKeys::Word(word)) => {
@@ -726,13 +924,20 @@ impl Converter<'_> {
                         );
                         KeySelection::List(Vec::new())
                     }
-                    Some(RawKeys::List(texts)) => {
+                    Some(RawKeys::List(values)) => {
                         let mut entries: Vec<KeyEntry> = Vec::new();
-                        for text in texts {
-                            match KeyEntry::parse(&text) {
-                                Ok(entry) if !entries.contains(&entry) => entries.push(entry),
-                                Ok(_) => {}
-                                Err(message) => self.problem(format!("{loc}.ssh.keys"), message),
+                        for (index, value) in values.into_iter().enumerate() {
+                            let at = format!("{loc}.ssh.keys[{index}]");
+                            let Some((entry, confirm)) = self.key_item(&at, value) else { continue };
+                            if let Some(confirm) = confirm {
+                                if entry_confirm.iter().any(|(known, _)| *known == entry) {
+                                    self.problem(at, format!("{entry} has a confirm of its own twice"));
+                                    continue;
+                                }
+                                entry_confirm.push((entry.clone(), confirm));
+                            }
+                            if !entries.contains(&entry) {
+                                entries.push(entry);
                             }
                         }
                         KeySelection::List(entries)
@@ -750,16 +955,31 @@ impl Converter<'_> {
                     None => default_confirm,
                     Some(text) => self.confirm(&format!("{loc}.ssh.confirm"), &text, default_confirm),
                 };
-                Some(SshPolicy { keys, confirm })
+                Some(SshPolicy { keys, confirm, entry_confirm })
             }
         };
-        let gpg = self.gpg(&loc, raw.gpg);
+        let (gpg, gpg_confirm) = self.gpg(&loc, raw.gpg);
         let defaults = defaults.hops;
-        let hops = raw.hops.map_or(defaults, |h| Hops {
-            ssh: h.ssh.unwrap_or(defaults.ssh),
-            git: h.git.unwrap_or(defaults.git),
-            gpg: h.gpg.unwrap_or(defaults.gpg),
-        });
+        let hops = match raw.hops {
+            None => defaults,
+            Some(h) => Hops {
+                ssh: h.ssh.unwrap_or(defaults.ssh),
+                git: h.git.unwrap_or(defaults.git),
+                gpg: h.gpg.unwrap_or(defaults.gpg),
+                confirm: match h.confirm.as_deref() {
+                    None => defaults.confirm,
+                    Some("separate") => HopConfirm::Separate,
+                    Some("shared") => HopConfirm::Shared,
+                    Some(other) => {
+                        self.problem(
+                            format!("{loc}.hops.confirm"),
+                            format!("unknown hops.confirm {other:?}: expected \"separate\" or \"shared\""),
+                        );
+                        defaults.confirm
+                    }
+                },
+            },
+        };
         let signing = raw.signing.and_then(|word| match word.as_str() {
             "ssh" => Some(Signing::Ssh),
             other => {
@@ -779,10 +999,13 @@ impl Converter<'_> {
                     self.problem(format!("{loc}.git[{i}].url"), err.to_string());
                     UrlPattern::unparsed(&rule.url)
                 });
-                GitRule { url, source: rule.source, permissions: rule.permissions, per: rule.per }
+                let confirm = rule
+                    .confirm
+                    .and_then(|value| self.token_confirm(&format!("{loc}.git[{i}].confirm"), value));
+                GitRule { url, source: rule.source, permissions: rule.permissions, per: rule.per, confirm }
             })
             .collect();
-        Profile { name: name.to_owned(), ssh, gpg, hops, signing, git }
+        Profile { name: name.to_owned(), ssh, gpg, gpg_confirm, hops, signing, git }
     }
 
     /// `confirm`: `"always"`, `"never"` or a duration; `fallback` after recording a

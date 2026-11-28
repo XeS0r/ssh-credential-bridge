@@ -17,12 +17,18 @@ pub struct GpgPolicy {
     /// `keys`: the keygrips (40 upper-case hex digits) that may be used and that the
     /// server may learn about; `None` for every key of the gpg-agent.
     pub keys: Option<Vec<String>>,
+    /// `PKSIGN` needs an approval from the core first ([`Response::Approval`]).
+    #[serde(default)]
+    pub confirm_sign: bool,
+    /// `PKDECRYPT` needs an approval from the core first.
+    #[serde(default)]
+    pub confirm_decrypt: bool,
 }
 
 impl GpgPolicy {
     /// Sign and/or decrypt with every key.
     pub fn new(sign: bool, decrypt: bool) -> GpgPolicy {
-        GpgPolicy { sign, decrypt, keys: None }
+        GpgPolicy { sign, decrypt, keys: None, confirm_sign: false, confirm_decrypt: false }
     }
 }
 
@@ -49,6 +55,10 @@ pub enum Request {
         conn: ConnId,
         /// The bytes (inquiry answers may hold secrets; wiped when dropped).
         data: SecretBytes,
+        /// The core approved this unit after [`Response::Approval`]; the worker forwards
+        /// it only if it is the command the approval was asked for.
+        #[serde(default)]
+        approved: bool,
     },
     /// Close the gpg-agent connection.
     Close {
@@ -74,6 +84,34 @@ pub enum Response {
         /// Whether the filter denied the command (`data` is then its `ERR` line).
         denied: bool,
     },
+    /// The command needs an approval first ([`GpgPolicy::confirm_sign`] /
+    /// `confirm_decrypt`); nothing was sent to gpg-agent. The core asks and sends the
+    /// unit again with `approved`, or answers the server itself.
+    Approval {
+        /// The operation.
+        operation: GpgOperation,
+        /// The keygrip selected with `SIGKEY`/`SETKEY` in this connection, if any.
+        keygrip: Option<String>,
+    },
     /// The connection is closed.
     Closed,
+}
+
+/// What a gpg approval is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GpgOperation {
+    /// `PKSIGN`.
+    Sign,
+    /// `PKDECRYPT`.
+    Decrypt,
+}
+
+impl GpgOperation {
+    /// The command verb.
+    pub fn verb(self) -> &'static str {
+        match self {
+            GpgOperation::Sign => "PKSIGN",
+            GpgOperation::Decrypt => "PKDECRYPT",
+        }
+    }
 }

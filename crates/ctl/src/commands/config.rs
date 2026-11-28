@@ -236,6 +236,9 @@ fn source_section(w: &mut Writer<'_>, source: &Source) {
     if source.kind.cached_by_bridge() {
         w.line(&path, "cache", source.cache.to_string());
     }
+    if let Some(confirm) = source.confirm {
+        w.line(&path, "confirm", confirm.describe());
+    }
 }
 
 /// `{ contents = "write" }`.
@@ -260,7 +263,26 @@ fn profile_section(w: &mut Writer<'_>, config: &Config, profile: &Profile) {
             let keys = match &ssh.keys {
                 KeySelection::All => quoted("all"),
                 KeySelection::List(entries) => {
-                    list(&entries.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    let items: Vec<String> = entries
+                        .iter()
+                        .map(|entry| {
+                            let text = quoted(&entry.to_string());
+                            match ssh.entry_confirm(entry) {
+                                None => text,
+                                Some(confirm) => {
+                                    let field = match entry {
+                                        credential_bridge_config::KeyEntry::Key(_) => "key",
+                                        credential_bridge_config::KeyEntry::Upstream(_) => "upstream",
+                                    };
+                                    format!(
+                                        "{{ {field} = {text}, confirm = {} }}",
+                                        quoted(&confirm.describe())
+                                    )
+                                }
+                            }
+                        })
+                        .collect();
+                    format!("[{}]", items.join(", "))
                 }
             };
             w.line(&path, "ssh.keys", keys);
@@ -274,16 +296,29 @@ fn profile_section(w: &mut Writer<'_>, config: &Config, profile: &Profile) {
     if profile.gpg.decrypt {
         gpg.push("decrypt".to_owned());
     }
-    match &profile.gpg.keys {
-        None => w.line(&path, "gpg", list(&gpg)),
-        Some(keys) => {
-            w.line(&path, "gpg.allow", list(&gpg));
-            w.line(&path, "gpg.keys", list(keys));
+    // keys and confirm need the table form of gpg.
+    let confirm = profile.gpg_confirm;
+    let confirmed = confirm != credential_bridge_config::GpgConfirm::default();
+    if profile.gpg.keys.is_none() && !confirmed {
+        w.line(&path, "gpg", list(&gpg));
+    } else {
+        w.line(&path, "gpg.allow", list(&gpg));
+    }
+    if let Some(keys) = &profile.gpg.keys {
+        w.line(&path, "gpg.keys", list(keys));
+    }
+    if confirmed {
+        if confirm.sign == confirm.decrypt {
+            w.line(&path, "gpg.confirm", quoted(&confirm.sign.describe()));
+        } else {
+            w.line(&path, "gpg.confirm.sign", quoted(&confirm.sign.describe()));
+            w.line(&path, "gpg.confirm.decrypt", quoted(&confirm.decrypt.describe()));
         }
     }
     w.line(&path, "hops.ssh", profile.hops.ssh.to_string());
     w.line(&path, "hops.git", profile.hops.git.to_string());
     w.line(&path, "hops.gpg", profile.hops.gpg.to_string());
+    w.line(&path, "hops.confirm", quoted(profile.hops.confirm.as_str()));
     if profile.signing.is_some() {
         w.line(&path, "signing", quoted("ssh"));
     }
@@ -294,6 +329,9 @@ fn profile_section(w: &mut Writer<'_>, config: &Config, profile: &Profile) {
             .sources
             .get(&rule.source)
             .is_some_and(|source| matches!(source.kind, SourceKind::GithubApp { .. }));
+        if let Some(confirm) = rule.confirm {
+            w.text(&format!("confirm = {}\n", confirm.describe()));
+        }
         if is_app {
             w.text(&format!("permissions = {}\n", permissions(&rule.permissions)));
             let per = rule.per.as_str();
@@ -580,6 +618,40 @@ ssh = { keys = ["fido"] }
         let text = report.text;
         let expected = format!("ssh.keys = [\"fido\", \"{}\", \"{}\"]", fingerprint(1), fingerprint(2));
         assert!(text.lines().any(|line| line == expected), "{text}");
+        let shown = Config::parse(&text, &ctx.paths).unwrap_or_else(|error| panic!("{error}\n{text}"));
+        assert_eq!(shown, load_config(&ctx).unwrap());
+    }
+
+    /// Every confirm form is shown so that the output loads to the same configuration.
+    #[test]
+    fn show_confirm_settings() {
+        let (_dir, ctx) = context();
+        let fingerprint = credential_bridge_config::KeyEntry::parse(&test_key(1)).unwrap().to_string();
+        write_config(
+            &ctx,
+            &format!(
+                "version = 2\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n[gpg]\n\
+                 [source.gh]\ntype = \"github\"\nauth = \"gh\"\nconfirm = {{ for = \"8h\", remember = \"owner\" }}\n\
+                 [profile.p]\nssh = {{ keys = [{{ upstream = \"fido\", confirm = \"1h\" }}, \"{fingerprint}\"] }}\n\
+                 gpg = {{ allow = [\"sign\", \"decrypt\"], confirm = {{ decrypt = \"always\" }} }}\n\
+                 hops = {{ confirm = \"shared\" }}\n\
+                 [[profile.p.git]]\nurl = \"https://github.com/*\"\nsource = \"gh\"\nconfirm = \"never\"\n\
+                 [profile.q]\ngpg = {{ allow = [\"sign\"], confirm = \"8h\" }}\n"
+            ),
+        );
+        let mut report = Report::default();
+        let _ = config(&ctx, &ConfigCommand::Show, &mut report).unwrap();
+        let text = report.text;
+        for line in [
+            format!("ssh.keys = [{{ upstream = \"fido\", confirm = \"1h\" }}, \"{fingerprint}\"]"),
+            "gpg.confirm.decrypt = \"always\"".to_owned(),
+            "gpg.confirm = \"8h\"".to_owned(),
+            "hops.confirm = \"shared\"".to_owned(),
+            "confirm = \"never\"".to_owned(),
+            "confirm = { for = \"8h\", remember = \"owner\" }".to_owned(),
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+        }
         let shown = Config::parse(&text, &ctx.paths).unwrap_or_else(|error| panic!("{error}\n{text}"));
         assert_eq!(shown, load_config(&ctx).unwrap());
     }

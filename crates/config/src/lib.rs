@@ -31,9 +31,9 @@ pub use error::{ConfigError, Problem};
 pub use key_entry::{KeyEntry, key_fingerprint};
 pub use load::daemon_settings;
 pub use model::{
-    AgentConfig, Config, Confirm, DaemonConfig, GitRule, GpgConfig, Hops, KeepassxcConfig, KeySelection,
-    KnownHost, Profile, Server, ServerKeys, Signing, SocketSpec, Source, SourceKind, SshPolicy, Upstream,
-    VaultConfig,
+    AgentConfig, Config, Confirm, DaemonConfig, GitRule, GpgConfig, GpgConfirm, HopConfirm, Hops,
+    KeepassxcConfig, KeySelection, KnownHost, Profile, Remember, Server, ServerKeys, Signing, SocketSpec,
+    Source, SourceKind, SshPolicy, TokenConfirm, Upstream, VaultConfig,
 };
 pub use pattern::{GitTarget, PatternError, UrlPattern};
 pub use secret_ref::{SecretRef, SecretRefError, VaultKind};

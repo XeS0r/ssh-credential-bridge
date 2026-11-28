@@ -212,11 +212,15 @@ fn design_example_parses_completely() {
                 KeyEntry::Upstream("yubikey".into()),
                 KeyEntry::Key("SHA256:mVPwvezndPv/ARoIadVY98vAC0g+P/5633yTC4d/wXE".parse().unwrap()),
             ]),
-            confirm: Confirm::Never
+            confirm: Confirm::Never,
+            entry_confirm: Vec::new(),
         })
     );
-    assert_eq!(build.gpg, GpgPolicy { sign: true, decrypt: false, keys: None });
-    assert_eq!(build.hops, Hops { ssh: true, git: false, gpg: false });
+    assert_eq!(
+        build.gpg,
+        GpgPolicy { sign: true, decrypt: false, keys: None, confirm_sign: false, confirm_decrypt: false }
+    );
+    assert_eq!(build.hops, Hops { ssh: true, git: false, gpg: false, confirm: Default::default() });
     assert_eq!(build.signing, None);
     assert_eq!(build.git.len(), 2);
     assert_eq!(build.git[0].url.as_str(), "https://github.com/my-org/*");
@@ -233,7 +237,8 @@ fn design_example_parses_completely() {
         dev.ssh,
         Some(SshPolicy {
             keys: KeySelection::All,
-            confirm: Confirm::Remember(Duration::from_secs(8 * 3600))
+            confirm: Confirm::Remember(Duration::from_secs(8 * 3600)),
+            entry_confirm: Vec::new(),
         })
     );
     assert_eq!(dev.signing, Some(Signing::Ssh));
@@ -310,8 +315,11 @@ source = "gh"
     let p = &config.profiles["p"];
     assert_eq!(p.ssh, None);
     assert!(!p.shows_upstream("anything"));
-    assert_eq!(p.gpg, GpgPolicy { sign: true, decrypt: true, keys: None });
-    assert_eq!(p.hops, Hops { ssh: true, git: true, gpg: false });
+    assert_eq!(
+        p.gpg,
+        GpgPolicy { sign: true, decrypt: true, keys: None, confirm_sign: false, confirm_decrypt: false }
+    );
+    assert_eq!(p.hops, Hops { ssh: true, git: true, gpg: false, confirm: Default::default() });
     assert_eq!(p.git[0].per, TokenScope::Repo);
     assert_eq!(config.profile_for(None), Some(&Profile::unregistered()));
 }
@@ -322,10 +330,14 @@ fn unregistered_profile_is_built_in() {
     assert_eq!(builtin.name, "unregistered");
     assert_eq!(
         builtin.ssh,
-        Some(SshPolicy { keys: KeySelection::List(Vec::new()), confirm: Confirm::Always })
+        Some(SshPolicy {
+            keys: KeySelection::List(Vec::new()),
+            confirm: Confirm::Always,
+            entry_confirm: Vec::new()
+        })
     );
     assert!(!builtin.shows_upstream("fido"), "not even public keys");
-    assert_eq!(builtin.hops, Hops { ssh: false, git: false, gpg: false });
+    assert_eq!(builtin.hops, Hops { ssh: false, git: false, gpg: false, confirm: Default::default() });
     assert_eq!(builtin.gpg, GpgPolicy::default());
     assert_eq!(builtin.signing, None);
     assert!(builtin.git.is_empty());
@@ -343,7 +355,8 @@ fn unregistered_profile_overrides_single_fields() {
         unregistered.ssh,
         Some(SshPolicy {
             keys: KeySelection::List(vec![KeyEntry::Upstream("fido".into())]),
-            confirm: Confirm::Remember(Duration::from_secs(8 * 3600))
+            confirm: Confirm::Remember(Duration::from_secs(8 * 3600)),
+            entry_confirm: Vec::new(),
         })
     );
     assert_eq!(unregistered.hops, Hops::NONE, "hops stay off");
@@ -355,7 +368,10 @@ fn unregistered_profile_overrides_single_fields() {
     ));
     let ssh = config.unregistered.ssh.as_ref().unwrap();
     assert_eq!((&ssh.keys, ssh.confirm), (&KeySelection::All, Confirm::Always));
-    assert_eq!(config.unregistered.hops, Hops { ssh: true, git: false, gpg: false });
+    assert_eq!(
+        config.unregistered.hops,
+        Hops { ssh: true, git: false, gpg: false, confirm: Default::default() }
+    );
 
     // Only hops written: ssh stays built in.
     let config = parse(&format!("{base}[profile.unregistered]\nhops = {{ ssh = true }}\n"));
@@ -1318,9 +1334,9 @@ socket = "/run/a.sock"
 ssh = { keys = ["a", "MD5:12:34:56", "SHA256:AAAA", "ssh-ed25519 broken"] }
 "#,
     );
-    assert_problem(&p, "profile.p.ssh.keys", "only SHA256");
-    assert_problem(&p, "profile.p.ssh.keys", "not a valid SHA256 fingerprint");
-    assert_problem(&p, "profile.p.ssh.keys", "not a public key line");
+    assert_problem(&p, "profile.p.ssh.keys[1]", "only SHA256");
+    assert_problem(&p, "profile.p.ssh.keys[2]", "not a valid SHA256 fingerprint");
+    assert_problem(&p, "profile.p.ssh.keys[3]", "not a public key line");
     assert_eq!(p.len(), 3, "{p:#?}");
 }
 
@@ -1360,9 +1376,18 @@ fn gpg_keys_by_keygrip() {
     ));
     assert_eq!(
         config.profiles["p"].gpg,
-        GpgPolicy { sign: true, decrypt: false, keys: Some(vec![A.to_owned()]) }
+        GpgPolicy {
+            sign: true,
+            decrypt: false,
+            keys: Some(vec![A.to_owned()]),
+            confirm_sign: false,
+            confirm_decrypt: false
+        }
     );
-    assert_eq!(config.profiles["q"].gpg, GpgPolicy { sign: false, decrypt: true, keys: None });
+    assert_eq!(
+        config.profiles["q"].gpg,
+        GpgPolicy { sign: false, decrypt: true, keys: None, confirm_sign: false, confirm_decrypt: false }
+    );
 
     let p = problems(&format!(
         "version = 2\n[gpg]\n[profile.a]\ngpg = {{ keys = [\"{A}\"] }}\n\
@@ -1382,4 +1407,142 @@ fn gpg_keys_by_keygrip() {
     assert_problem(&p, "profile.e.gpg", "unknown field `key`");
     assert_problem(&p, "profile.f.gpg", "gpg must be");
     assert_problem(&p, "profile.g.gpg", "gpg must be a list");
+}
+
+#[test]
+fn confirm_per_key_token_gpg_and_hops() {
+    let fingerprint = key(1).fingerprint(ssh_key::HashAlg::Sha256);
+    let config = parse(&format!(
+        r#"
+version = 2
+[agent]
+[[agent.upstream]]
+name = "fido"
+socket = "/run/fido.sock"
+[[agent.upstream]]
+name = "op"
+socket = "/run/op.sock"
+[gpg]
+[source.gh]
+type = "github"
+auth = "gh"
+confirm = "1h"
+[source.plain]
+type = "helper"
+helper = "manager"
+[profile.p]
+ssh = {{ confirm = "never", keys = [
+  "fido",
+  {{ key = "{fingerprint}", confirm = "always" }},
+  {{ upstream = "op", confirm = "8h" }},
+] }}
+gpg = {{ allow = ["sign", "decrypt"], confirm = {{ decrypt = "always" }} }}
+hops = {{ confirm = "shared" }}
+[[profile.p.git]]
+url = "https://github.com/a/*"
+source = "gh"
+[[profile.p.git]]
+url = "https://github.com/b/*"
+source = "gh"
+confirm = {{ for = "8h", remember = "owner" }}
+[[profile.p.git]]
+url = "https://github.com/c/*"
+source = "gh"
+confirm = "never"
+[[profile.p.git]]
+url = "https://git.example.com/*"
+source = "plain"
+[profile.q]
+gpg = {{ allow = ["sign"], confirm = "8h" }}
+"#
+    ));
+    let p = &config.profiles["p"];
+    let ssh = p.ssh.as_ref().unwrap();
+    let blob = |seed: u8| key(seed).to_bytes().unwrap();
+    let hours = |h: u64| Confirm::Remember(Duration::from_secs(h * 3600));
+    assert_eq!(ssh.confirm_for("op", &blob(1)), Confirm::Always, "the key's entry wins over its upstream's");
+    assert_eq!(ssh.confirm_for("op", &blob(2)), hours(8), "the upstream's entry");
+    assert_eq!(ssh.confirm_for("fido", &blob(2)), Confirm::Never, "ssh.confirm");
+    assert_eq!(ssh.entry_confirm(&KeyEntry::Upstream("fido".into())), None);
+    assert_eq!(ssh.keys.upstreams().collect::<Vec<_>>(), ["fido", "op"]);
+
+    assert_eq!(p.gpg_confirm, GpgConfirm { sign: Confirm::Never, decrypt: Confirm::Always });
+    assert!(!p.gpg.confirm_sign && p.gpg.confirm_decrypt);
+    let q = &config.profiles["q"];
+    assert_eq!(q.gpg_confirm, GpgConfirm { sign: hours(8), decrypt: hours(8) });
+    assert!(q.gpg.confirm_sign && !q.gpg.confirm_decrypt, "decrypt is not allowed, so nothing to ask");
+    assert_eq!(p.hops.confirm, HopConfirm::Shared);
+    assert!(p.hops.ssh, "hops.ssh keeps its default");
+
+    let confirm = |index: usize| config.token_confirm(&p.git[index]);
+    assert_eq!(confirm(0), TokenConfirm { confirm: hours(1), remember: Remember::Repo }, "the source's");
+    assert_eq!(confirm(1), TokenConfirm { confirm: hours(8), remember: Remember::Owner }, "the rule's");
+    assert_eq!(confirm(2).confirm, Confirm::Never, "a rule's never wins over its source");
+    assert_eq!(confirm(3), TokenConfirm::NEVER);
+    assert_eq!(confirm(1).describe(), "{ for = \"8h\", remember = \"owner\" }");
+    assert_eq!(confirm(0).describe(), "\"1h\"");
+}
+
+/// `{ upstream = … }` takes the upstream as the string form does: trimmed, and never a
+/// fingerprint or key line.
+#[test]
+fn table_upstream_entries_are_names() {
+    let base = "version = 2\n[agent]\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/run/fido.sock\"\n[profile.p]\n";
+    let config =
+        parse(&format!("{base}ssh = {{ keys = [{{ upstream = \" fido \", confirm = \"always\" }}] }}\n"));
+    let ssh = config.profiles["p"].ssh.as_ref().unwrap();
+    assert_eq!(ssh.keys.upstreams().collect::<Vec<_>>(), ["fido"]);
+    assert_eq!(ssh.entry_confirm(&KeyEntry::Upstream("fido".into())), Some(Confirm::Always));
+    let fingerprint = key(1).fingerprint(ssh_key::HashAlg::Sha256);
+    let p = problems(&format!("{base}ssh = {{ keys = [{{ upstream = \"{fingerprint}\" }}] }}\n"));
+    assert_problem(&p, "profile.p.ssh.keys[0].upstream", "is no upstream name; a single key goes in key =");
+}
+
+#[test]
+fn confirm_problems() {
+    let p = problems(
+        r#"
+version = 2
+[agent]
+[[agent.upstream]]
+name = "fido"
+socket = "/run/fido.sock"
+[gpg]
+[source.a]
+type = "helper"
+helper = "manager"
+confirm = { for = "always", remember = "owner" }
+[source.b]
+type = "helper"
+helper = "manager"
+confirm = { remember = "owner" }
+[source.c]
+type = "helper"
+helper = "manager"
+confirm = { for = "8h", remember = "org" }
+[source.d]
+type = "helper"
+helper = "manager"
+confirm = "soon"
+[profile.p]
+ssh = { keys = [{ key = "fido" }, { upstream = "fido", key = "SHA256:x" }, { upstream = "fido", confirm = "later" }, 3] }
+gpg = { allow = ["sign"], confirm = { sign = "8h", encrypt = "always" } }
+hops = { confirm = "together" }
+[[profile.p.git]]
+url = "https://github.com/*"
+source = "a"
+confirm = 5
+"#,
+    );
+    assert_problem(&p, "source.a.confirm.for", "remembers nothing");
+    assert_problem(&p, "source.b.confirm.for", "confirm needs for");
+    assert_problem(&p, "source.c.confirm.remember", "unknown remember \"org\"");
+    assert_problem(&p, "source.d.confirm", "invalid confirm \"soon\"");
+    assert_problem(&p, "profile.p.ssh.keys[0].key", "an upstream goes in upstream =");
+    assert_problem(&p, "profile.p.ssh.keys[1]", "exactly one of key");
+    assert_problem(&p, "profile.p.ssh.keys[2].confirm", "invalid confirm \"later\"");
+    assert_problem(&p, "profile.p.ssh.keys[3]", "a keys entry is a string");
+    assert_problem(&p, "profile.p.gpg.confirm", "unknown field `encrypt`");
+    assert_problem(&p, "profile.p.hops.confirm", "expected \"separate\" or \"shared\"");
+    assert_problem(&p, "profile.p.git[0].confirm", "confirm must be");
 }

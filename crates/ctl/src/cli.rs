@@ -28,6 +28,9 @@ pub enum Command {
     Check(CheckArgs),
     /// Show the audit log.
     Log(LogArgs),
+    /// Show what each server may use: ssh keys, git tokens, gpg, hops and signing, each
+    /// with its approval rule (keys as the running daemon sees them).
+    Access(AccessArgs),
     /// Show, check or edit the whole configuration file.
     #[command(subcommand)]
     Config(ConfigCommand),
@@ -196,6 +199,37 @@ pub struct CheckArgs {
     /// Check every configured server as well.
     #[arg(long)]
     pub all: bool,
+}
+
+/// Arguments of `access`.
+#[derive(Debug, Clone, Args)]
+pub struct AccessArgs {
+    /// Only these servers (`unregistered` for hosts without an entry); default: all.
+    #[arg(value_name = "SERVER")]
+    pub servers: Vec<String>,
+    /// One line per grant instead of a tree.
+    #[arg(long, conflicts_with_all = ["by", "json"])]
+    pub list: bool,
+    /// Group the tree by server (default), by key (ssh and gpg) or by token source.
+    #[arg(long, value_enum)]
+    pub by: Option<AccessBy>,
+    /// The grants as JSON.
+    #[arg(long, conflicts_with = "by")]
+    pub json: bool,
+    /// Do not ask the daemon for the keys: show the configuration only.
+    #[arg(long)]
+    pub offline: bool,
+}
+
+/// `access --by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AccessBy {
+    /// Server → ssh / git / gpg / hops.
+    Server,
+    /// Key → servers.
+    Key,
+    /// Token source → servers and rules.
+    Source,
 }
 
 /// Arguments of `server keys`.
@@ -508,17 +542,59 @@ pub enum SourceCommand {
 
 /// Arguments of `source set`.
 #[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("change").multiple(true).required(true)
+    .args(["user", "no_user", "confirm", "no_confirm"])))]
 pub struct SourceSetArgs {
     /// The `[source.*]` name.
     pub name: String,
     /// The gh account (GitHub login) whose tokens servers get (gh sources only).
-    #[arg(long, value_name = "LOGIN", conflicts_with = "no_user", required_unless_present = "no_user")]
+    #[arg(long, value_name = "LOGIN", conflicts_with = "no_user")]
     pub user: Option<String>,
     /// Use the account active in gh again (removes `user`).
     #[arg(long)]
     pub no_user: bool,
     #[command(flatten)]
+    pub confirm: ConfirmArgs,
+    /// No approval dialog for this source any more (removes `confirm`).
+    #[arg(long, conflicts_with = "confirm")]
+    pub no_confirm: bool,
+    #[command(flatten)]
     pub write: WriteArgs,
+}
+
+/// `--confirm` and `--remember` of sources and git rules.
+#[derive(Debug, Clone, Default, Args)]
+pub struct ConfirmArgs {
+    /// An approval dialog before a token goes out: always, never, or a duration such as
+    /// 8h for which an approval is remembered.
+    #[arg(long, value_name = "WHEN")]
+    pub confirm: Option<String>,
+    /// What one approval covers (with a duration): the repository (default), every
+    /// repository of its owner, or everything the rule matches.
+    #[arg(long, value_enum, requires = "confirm")]
+    pub remember: Option<RememberArg>,
+}
+
+/// `--remember`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RememberArg {
+    /// The repository asked for.
+    Repo,
+    /// Every repository of the same owner.
+    Owner,
+    /// Everything the rule matches.
+    Rule,
+}
+
+impl RememberArg {
+    /// The configuration word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RememberArg::Repo => "repo",
+            RememberArg::Owner => "owner",
+            RememberArg::Rule => "rule",
+        }
+    }
 }
 
 /// `source add …`.
@@ -608,6 +684,8 @@ pub struct GithubSourceArgs {
     #[arg(long, requires = "create")]
     pub public: bool,
     #[command(flatten)]
+    pub confirm: ConfirmArgs,
+    #[command(flatten)]
     pub write: WriteArgs,
 }
 
@@ -637,6 +715,8 @@ pub struct TokenSourceArgs {
     #[arg(long)]
     pub no_cache: bool,
     #[command(flatten)]
+    pub confirm: ConfirmArgs,
+    #[command(flatten)]
     pub write: WriteArgs,
 }
 
@@ -648,6 +728,8 @@ pub struct HelperSourceArgs {
     /// The helper as in `credential.helper`.
     #[arg(long)]
     pub helper: String,
+    #[command(flatten)]
+    pub confirm: ConfirmArgs,
     #[command(flatten)]
     pub write: WriteArgs,
 }
@@ -728,8 +810,27 @@ pub enum RuleCommand {
     Add(RuleAddArgs),
     /// List the rules of a profile in order.
     List(NameArg),
+    /// Change the approval dialog of the rule with this URL pattern.
+    Set(RuleSetArgs),
     /// Remove the rule with this URL pattern.
     Remove(RuleRemoveArgs),
+}
+
+/// Arguments of `profile rule set`.
+#[derive(Debug, Clone, Args)]
+#[command(group(clap::ArgGroup::new("change").required(true).args(["confirm", "no_confirm"])))]
+pub struct RuleSetArgs {
+    /// The `[profile.*]` name.
+    pub profile: String,
+    /// The URL pattern of the rule, as written.
+    pub url: String,
+    #[command(flatten)]
+    pub confirm: ConfirmArgs,
+    /// Take the source's `confirm` again (removes the rule's).
+    #[arg(long, conflicts_with = "confirm")]
+    pub no_confirm: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
 }
 
 /// How many repositories one GitHub App token covers.
@@ -762,6 +863,9 @@ pub struct RuleAddArgs {
     /// Insert before the rule with this URL pattern instead of appending.
     #[arg(long, value_name = "URL")]
     pub before: Option<String>,
+    /// The approval dialog, instead of the source's (`never` for none).
+    #[command(flatten)]
+    pub confirm: ConfirmArgs,
     #[command(flatten)]
     pub write: WriteArgs,
 }
@@ -1087,6 +1191,56 @@ mod tests {
     }
 
     /// `--no-cache` exists for the sources whose tokens the bridge caches, not for helpers.
+    #[test]
+    fn access_confirm_and_rule_set() {
+        let Command::Access(args) = parse(&["access", "build", "--by", "key", "--offline"]).unwrap().command
+        else {
+            panic!("not access")
+        };
+        assert_eq!(
+            (args.servers.as_slice(), args.by, args.offline),
+            (&["build".to_owned()][..], Some(AccessBy::Key), true)
+        );
+        assert!(parse(&["access", "--list", "--json"]).is_err(), "one view");
+        assert!(parse(&["access", "--list", "--by", "key"]).is_err());
+
+        let Command::Profile(ProfileCommand::Rule(RuleCommand::Set(set))) = parse(&[
+            "profile",
+            "rule",
+            "set",
+            "dev",
+            "https://x/*",
+            "--confirm",
+            "8h",
+            "--remember",
+            "owner",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("not rule set")
+        };
+        assert_eq!(
+            (set.confirm.confirm.as_deref(), set.confirm.remember),
+            (Some("8h"), Some(RememberArg::Owner))
+        );
+        assert!(parse(&["profile", "rule", "set", "dev", "https://x/*"]).is_err(), "something to change");
+        assert!(parse(&["profile", "rule", "set", "dev", "u", "--confirm", "1h", "--no-confirm"]).is_err());
+        assert!(
+            parse(&["profile", "rule", "set", "dev", "u", "--remember", "rule"]).is_err(),
+            "remember needs confirm"
+        );
+
+        let Command::Source(SourceCommand::Set(set)) =
+            parse(&["source", "set", "gh", "--confirm", "always"]).unwrap().command
+        else {
+            panic!("not source set")
+        };
+        assert_eq!((set.user, set.confirm.confirm.as_deref()), (None, Some("always")));
+        assert!(parse(&["source", "set", "gh"]).is_err(), "something to change");
+        assert!(parse(&["source", "add", "helper", "h", "--helper", "manager", "--confirm", "1h"]).is_ok());
+    }
+
     #[test]
     fn no_cache_only_where_the_bridge_caches() {
         let cli =

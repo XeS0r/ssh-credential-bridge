@@ -4,11 +4,13 @@
 use crate::GpgError;
 use crate::GpgPolicy;
 use crate::assuan::{
-    ClientLine, ERR_FORBIDDEN, ERR_NO_SECRET_KEY, NO_SECRET_KEY_TEXT, err_line, ok_line, parse_client_line,
+    ClientLine, ERR_FORBIDDEN, ERR_NO_SECRET_KEY, ERR_NOT_FOUND, NO_SECRET_KEY_TEXT, NOT_FOUND_TEXT,
+    err_line, ok_line, parse_client_line,
 };
 use crate::filter::{DenyReason, Verdict, check_command};
 use crate::framing::{Turn, TurnEnd};
 use crate::keys::{ListAnswer, filter_list, listed, parse_keygrip, wants_list, words};
+pub use credential_bridge_proto::ipc::gpg::GpgOperation;
 
 /// Where the tunnel is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +38,15 @@ pub enum UnitAction {
     Reply(Vec<u8>),
     /// The filter denied the command: send these bytes (its `ERR` line) back as the turn.
     Deny(Vec<u8>),
+    /// The command needs an approval first (`confirm`); nothing goes to gpg-agent. Send
+    /// the unit again with `approved` ([`FilterSession::client_unit_approved`]) or
+    /// answer it yourself.
+    NeedsApproval {
+        /// The operation.
+        operation: GpgOperation,
+        /// The keygrip selected with `SIGKEY`/`SETKEY` in this connection, if any.
+        keygrip: Option<String>,
+    },
 }
 
 /// The verb of a command unit as the audit log shows it, upper case. `None` for an
@@ -57,10 +68,14 @@ enum KeyRule {
     Forward,
     /// Forward this line instead (`HAVEKEY` with only the listed keys).
     Rewrite(Vec<u8>),
-    /// Answer as gpg-agent does for a key it does not hold.
+    /// Answer as gpg-agent answers `HAVEKEY` for a key it does not hold.
     NoSecretKey,
+    /// Answer as gpg-agent answers `KEYINFO` for a key it does not hold.
+    NotFound,
     /// Deny it ([`DenyReason::KeyNotPermitted`]).
     Deny,
+    /// Deny it ([`DenyReason::MalformedKey`]).
+    Malformed,
 }
 
 /// One tunnel's filter state.
@@ -82,6 +97,9 @@ pub struct FilterSession {
     list_answer: Option<ListAnswer>,
     /// The list answer of the last turn, until [`FilterSession::filter_output`] takes it.
     trim: Option<ListAnswer>,
+    /// The operation the last unit asked an approval for ([`UnitAction::NeedsApproval`]);
+    /// only the next unit may come back approved, and only for that operation.
+    asked: Option<GpgOperation>,
 }
 
 impl FilterSession {
@@ -95,6 +113,7 @@ impl FilterSession {
             selecting: None,
             list_answer: None,
             trim: None,
+            asked: None,
         }
     }
 
@@ -103,8 +122,17 @@ impl FilterSession {
     /// Errors: [`GpgError::Protocol`] if the unit does not fit the state (a command
     /// while inquiring, data while idle, anything while awaiting a turn or closed).
     pub fn client_unit(&mut self, unit: &[u8]) -> Result<UnitAction, GpgError> {
+        self.client_unit_approved(unit, false)
+    }
+
+    /// [`FilterSession::client_unit`] for a unit the caller approved after
+    /// [`UnitAction::NeedsApproval`]. `approved` counts only for the very next unit
+    /// after that answer and only for the same operation; otherwise the unit is asked
+    /// for again.
+    pub fn client_unit_approved(&mut self, unit: &[u8], approved: bool) -> Result<UnitAction, GpgError> {
+        let asked = self.asked.take();
         match self.state {
-            SessionState::Idle => self.command_unit(unit),
+            SessionState::Idle => self.command_unit(unit, asked.filter(|_| approved)),
             SessionState::Inquiring => self.inquiry_unit(unit),
             SessionState::Greeting => Err(GpgError::Protocol("input before the greeting")),
             SessionState::AwaitingTurn => Err(GpgError::Protocol("input while a reply is pending")),
@@ -113,7 +141,7 @@ impl FilterSession {
     }
 
     /// A unit in state [`SessionState::Idle`]: exactly one command line.
-    fn command_unit(&mut self, unit: &[u8]) -> Result<UnitAction, GpgError> {
+    fn command_unit(&mut self, unit: &[u8], approved: Option<GpgOperation>) -> Result<UnitAction, GpgError> {
         let line = unit.strip_suffix(b"\n").ok_or(GpgError::Malformed("unit without final LF"))?;
         if line.contains(&b'\n') {
             return Err(GpgError::Protocol("more than one command in a unit"));
@@ -129,15 +157,30 @@ impl FilterSession {
         match check_command(&self.policy, verb, args) {
             Verdict::Allow => {
                 let mut forward = zeroize::Zeroizing::new(unit.to_vec());
-                if let Some(keys) = self.policy.keys.clone() {
-                    match self.key_rule(&keys, verb, args) {
-                        KeyRule::Forward => {}
-                        KeyRule::Rewrite(line) => forward = zeroize::Zeroizing::new(line),
-                        KeyRule::NoSecretKey => {
-                            return Ok(UnitAction::Reply(err_line(ERR_NO_SECRET_KEY, NO_SECRET_KEY_TEXT)));
-                        }
-                        KeyRule::Deny => return deny(DenyReason::KeyNotPermitted),
+                let keys = self.policy.keys.clone();
+                match self.key_rule(keys.as_deref(), verb, args) {
+                    KeyRule::Forward => {}
+                    KeyRule::Rewrite(line) => forward = zeroize::Zeroizing::new(line),
+                    KeyRule::NoSecretKey => {
+                        return Ok(UnitAction::Reply(err_line(ERR_NO_SECRET_KEY, NO_SECRET_KEY_TEXT)));
                     }
+                    KeyRule::NotFound => {
+                        return Ok(UnitAction::Reply(err_line(ERR_NOT_FOUND, NOT_FOUND_TEXT)));
+                    }
+                    KeyRule::Deny => return deny(DenyReason::KeyNotPermitted),
+                    KeyRule::Malformed => return deny(DenyReason::MalformedKey),
+                }
+                let operation = match verb.to_ascii_uppercase().as_str() {
+                    "PKSIGN" if self.policy.confirm_sign => Some(GpgOperation::Sign),
+                    "PKDECRYPT" if self.policy.confirm_decrypt => Some(GpgOperation::Decrypt),
+                    _ => None,
+                };
+                if let Some(operation) = operation.filter(|operation| approved != Some(*operation)) {
+                    // An approval must name the key: without one selected there is nothing
+                    // to show, and a remembered answer would cover any key.
+                    let Some(keygrip) = self.selected.clone() else { return deny(DenyReason::NoKeySelected) };
+                    self.asked = Some(operation);
+                    return Ok(UnitAction::NeedsApproval { operation, keygrip: Some(keygrip) });
                 }
                 self.bye_pending = verb.eq_ignore_ascii_case("BYE");
                 self.state = SessionState::AwaitingTurn;
@@ -148,29 +191,40 @@ impl FilterSession {
         }
     }
 
-    /// What `keys` makes of an allowed command; remembers the key selection and list
-    /// answer it leads to.
-    fn key_rule(&mut self, keys: &[String], verb: &str, args: &[u8]) -> KeyRule {
+    /// What `keys` makes of an allowed command (without `keys` everything passes); remembers
+    /// the key selection (for dialogs as for `keys`) and the list answer it leads to.
+    fn key_rule(&mut self, keys: Option<&[String]>, verb: &str, args: &[u8]) -> KeyRule {
         let verb = verb.to_ascii_uppercase();
-        match verb.as_str() {
-            // One argument, the keygrip; anything else selects no listed key.
-            "SIGKEY" | "SETKEY" => {
-                let mut arguments = words(args);
-                match (arguments.next().and_then(parse_keygrip), arguments.next()) {
-                    (Some(keygrip), None) if listed(keys, &keygrip) => {
-                        self.selecting = Some(Some(keygrip));
-                        KeyRule::Forward
-                    }
-                    _ => {
-                        self.selected = None;
-                        KeyRule::Deny
-                    }
+        if matches!(verb.as_str(), "SIGKEY" | "SETKEY" | "RESET") {
+            let mut arguments = words(args);
+            let keygrip = match (arguments.next().and_then(parse_keygrip), arguments.next()) {
+                (Some(keygrip), None) if verb != "RESET" => Some(keygrip),
+                _ => None,
+            };
+            return match (verb.as_str(), keys) {
+                ("RESET", _) => {
+                    self.selecting = Some(None);
+                    KeyRule::Forward
                 }
-            }
-            "RESET" => {
-                self.selecting = Some(None);
-                KeyRule::Forward
-            }
+                // gpg sends the keygrip alone; gpg-agent takes the first word and ignores
+                // the rest, so anything else would select a key the bridge cannot name.
+                (_, _) if keygrip.is_none() => {
+                    self.selected = None;
+                    KeyRule::Malformed
+                }
+                // One argument, the keygrip; anything else selects no listed key.
+                (_, Some(keys)) if !keygrip.as_ref().is_some_and(|keygrip| listed(keys, keygrip)) => {
+                    self.selected = None;
+                    KeyRule::Deny
+                }
+                _ => {
+                    self.selecting = Some(keygrip);
+                    KeyRule::Forward
+                }
+            };
+        }
+        let Some(keys) = keys else { return KeyRule::Forward };
+        match verb.as_str() {
             "PKSIGN" | "PKDECRYPT" if self.selected.is_none() => KeyRule::Deny,
             "HAVEKEY" if wants_list(args) => {
                 self.list_answer = Some(ListAnswer::Havekey);
@@ -178,6 +232,8 @@ impl FilterSession {
             }
             // `HAVEKEY <keygrip>…`: OK if gpg-agent holds any of them; asked only for
             // the listed ones.
+            // Without a keygrip gpg-agent answers with its own error.
+            "HAVEKEY" if words(args).next().is_none() => KeyRule::Forward,
             "HAVEKEY" => {
                 let asked: Vec<String> = words(args).filter_map(parse_keygrip).collect();
                 let kept: Vec<&String> = asked.iter().filter(|keygrip| listed(keys, keygrip)).collect();
@@ -194,12 +250,13 @@ impl FilterSession {
                 self.list_answer = Some(ListAnswer::Keyinfo);
                 KeyRule::Forward
             }
-            // The keygrip is the last word after the options.
-            "KEYINFO" => match words(args).filter(|word| !word.starts_with(b"--")).last() {
+            // gpg-agent takes the first word after the leading options and ignores the
+            // rest; a listed key further on must not let a hidden first one through.
+            "KEYINFO" => match words(args).find(|word| !word.starts_with(b"--")) {
                 Some(word) if parse_keygrip(word).is_some_and(|keygrip| listed(keys, &keygrip)) => {
                     KeyRule::Forward
                 }
-                Some(_) => KeyRule::NoSecretKey,
+                Some(_) => KeyRule::NotFound,
                 None => KeyRule::Forward,
             },
             _ => KeyRule::Forward,
@@ -301,14 +358,16 @@ mod tests {
         session
     }
 
-    const SIGN: GpgPolicy = GpgPolicy { sign: true, decrypt: false, keys: None };
+    const SIGN: GpgPolicy =
+        GpgPolicy { sign: true, decrypt: false, keys: None, confirm_sign: false, confirm_decrypt: false };
 
     #[test]
     fn forwards_allowed_commands() {
         let mut session = open(SIGN);
+        let sigkey = format!("SIGKEY {A}\n");
         assert_eq!(
-            session.client_unit(b"SIGKEY ABC\n").unwrap(),
-            UnitAction::Forward(b"SIGKEY ABC\n".to_vec().into())
+            session.client_unit(sigkey.as_bytes()).unwrap(),
+            UnitAction::Forward(sigkey.as_bytes().to_vec().into())
         );
         assert_eq!(session.state(), SessionState::AwaitingTurn);
         assert!(matches!(session.client_unit(b"NOP\n"), Err(GpgError::Protocol(_))));
@@ -347,7 +406,13 @@ mod tests {
 
     #[test]
     fn inquiry_round_trip() {
-        let mut session = open(GpgPolicy { sign: true, decrypt: true, keys: None });
+        let mut session = open(GpgPolicy {
+            sign: true,
+            decrypt: true,
+            keys: None,
+            confirm_sign: false,
+            confirm_decrypt: false,
+        });
         session.client_unit(b"PKDECRYPT\n").unwrap();
         session.server_turn(&turn(b"S INQUIRE_MAXLEN 4096\nINQUIRE CIPHERTEXT\n")).unwrap();
         assert_eq!(session.state(), SessionState::Inquiring);
@@ -371,7 +436,13 @@ mod tests {
     const B: &str = "89ABCDEF0123456789ABCDEF0123456789ABCDEF";
 
     fn only_a() -> FilterSession {
-        open(GpgPolicy { sign: true, decrypt: true, keys: Some(vec![A.to_owned()]) })
+        open(GpgPolicy {
+            sign: true,
+            decrypt: true,
+            keys: Some(vec![A.to_owned()]),
+            confirm_sign: false,
+            confirm_decrypt: false,
+        })
     }
 
     fn forwards(session: &mut FilterSession, unit: &str, answer: &str) {
@@ -396,8 +467,8 @@ mod tests {
         // No key selected yet: nothing to sign with.
         assert!(denied(&mut session, "PKSIGN\n").contains("PKSIGN key not allowed by the profile"));
         assert!(denied(&mut session, &format!("SIGKEY {B}\n")).contains("SIGKEY key not allowed"));
-        assert!(denied(&mut session, "SETKEY nonsense\n").contains("SETKEY key not allowed"));
-        assert!(denied(&mut session, &format!("SIGKEY {A} {B}\n")).contains("key not allowed"));
+        assert!(denied(&mut session, "SETKEY nonsense\n").contains("SETKEY needs exactly one keygrip"));
+        assert!(denied(&mut session, &format!("SIGKEY {A} {B}\n")).contains("needs exactly one keygrip"));
         // gpg-agent refuses the key: still nothing selected.
         forwards(&mut session, &format!("SIGKEY {}\n", A.to_ascii_lowercase()), "ERR 1 bad\n");
         denied(&mut session, "PKSIGN\n");
@@ -414,7 +485,13 @@ mod tests {
         forwards(&mut session, "RESET\n", "OK\n");
         denied(&mut session, "PKDECRYPT\n");
         // Without a key list every key may be used.
-        let mut all = open(GpgPolicy { sign: true, decrypt: false, keys: None });
+        let mut all = open(GpgPolicy {
+            sign: true,
+            decrypt: false,
+            keys: None,
+            confirm_sign: false,
+            confirm_decrypt: false,
+        });
         forwards(&mut all, &format!("SIGKEY {B}\n"), "OK\n");
         forwards(&mut all, "PKSIGN\n", "OK\n");
         forwards(&mut all, "PKSIGN\n", "OK\n");
@@ -423,11 +500,19 @@ mod tests {
     #[test]
     fn other_keys_look_missing() {
         let mut session = only_a();
+        // As gpg-agent 2.4.8 answers for keys it does not hold.
         let missing = UnitAction::Reply(b"ERR 67108881 No secret key <GPG Agent>\n".to_vec());
+        let not_found = UnitAction::Reply(b"ERR 67108891 Not found <GPG Agent>\n".to_vec());
         assert_eq!(session.client_unit(format!("HAVEKEY {B}\n").as_bytes()).unwrap(), missing);
-        assert_eq!(session.client_unit(format!("KEYINFO {B}\n").as_bytes()).unwrap(), missing);
-        assert_eq!(session.client_unit(format!("KEYINFO --data {B}\n").as_bytes()).unwrap(), missing);
-        assert_eq!(session.client_unit(b"KEYINFO junk\n").unwrap(), missing);
+        assert_eq!(session.client_unit(format!("KEYINFO {B}\n").as_bytes()).unwrap(), not_found);
+        assert_eq!(session.client_unit(format!("KEYINFO --data {B}\n").as_bytes()).unwrap(), not_found);
+        assert_eq!(session.client_unit(b"KEYINFO junk\n").unwrap(), not_found);
+        // gpg-agent answers about the first keygrip and ignores the rest.
+        assert_eq!(session.client_unit(format!("KEYINFO {B} {A}\n").as_bytes()).unwrap(), not_found);
+        assert_eq!(
+            session.client_unit(format!("KEYINFO --ssh-fpr {B} {A}\n").as_bytes()).unwrap(),
+            not_found
+        );
         assert_eq!(session.state(), SessionState::Idle);
         forwards(&mut session, &format!("HAVEKEY {A}\n"), "OK\n");
         forwards(
@@ -441,6 +526,8 @@ mod tests {
             UnitAction::Forward(format!("HAVEKEY {A}\n").into_bytes().into())
         );
         session.server_turn(&turn(b"OK\n")).unwrap();
+        // No keygrip at all: gpg-agent's own answer.
+        forwards(&mut session, "HAVEKEY\n", "ERR 1 syntax\n");
     }
 
     #[test]
@@ -463,10 +550,85 @@ mod tests {
         let text = format!("S KEYINFO {B} x\nOK\n");
         assert_eq!(*session.filter_output(text.clone().into_bytes().into()).unwrap(), text.into_bytes());
         // Without a key list nothing is trimmed.
-        let mut all = open(GpgPolicy { sign: true, decrypt: false, keys: None });
+        let mut all = open(GpgPolicy {
+            sign: true,
+            decrypt: false,
+            keys: None,
+            confirm_sign: false,
+            confirm_decrypt: false,
+        });
         forwards(&mut all, "KEYINFO --list\n", "OK\n");
         let text = format!("S KEYINFO {B} x\nOK\n");
         assert_eq!(*all.filter_output(text.clone().into_bytes().into()).unwrap(), text.into_bytes());
+    }
+
+    #[test]
+    fn confirm_asks_before_sign_and_decrypt() {
+        let mut session = open(GpgPolicy {
+            sign: true,
+            decrypt: true,
+            keys: None,
+            confirm_sign: true,
+            confirm_decrypt: false,
+        });
+        // The selected key is named, also without a key list.
+        forwards(&mut session, &format!("SIGKEY {}\n", A.to_ascii_lowercase()), "OK\n");
+        let asked = session.client_unit(b"PKSIGN\n").unwrap();
+        assert_eq!(
+            asked,
+            UnitAction::NeedsApproval { operation: GpgOperation::Sign, keygrip: Some(A.to_owned()) }
+        );
+        assert_eq!(session.state(), SessionState::Idle, "nothing went to gpg-agent");
+        assert_eq!(
+            session.client_unit_approved(b"PKSIGN\n", true).unwrap(),
+            UnitAction::Forward(b"PKSIGN\n".to_vec().into())
+        );
+        session.server_turn(&turn(b"D sig\nOK\n")).unwrap();
+        // An approval holds for the next unit only, and only for the same operation.
+        assert!(matches!(
+            session.client_unit_approved(b"PKSIGN\n", true).unwrap(),
+            UnitAction::NeedsApproval { .. }
+        ));
+        forwards(&mut session, "NOP\n", "OK\n");
+        assert!(matches!(
+            session.client_unit_approved(b"PKSIGN\n", true).unwrap(),
+            UnitAction::NeedsApproval { .. }
+        ));
+        // PKDECRYPT needs none here.
+        forwards(&mut session, "PKDECRYPT\n", "OK\n");
+        // RESET clears the selected key: without one there is nothing to approve.
+        forwards(&mut session, "RESET\n", "OK\n");
+        assert!(
+            denied(&mut session, "PKSIGN\n")
+                .contains("PKSIGN needs a key selected with SIGKEY or SETKEY first")
+        );
+        // gpg-agent would take the first word of `SIGKEY <grip> extra` and select a key
+        // the bridge cannot name: refused also without a key list, and it unselects.
+        forwards(&mut session, &format!("SIGKEY {A}\n"), "OK\n");
+        assert!(
+            denied(&mut session, &format!("SIGKEY {B} extra\n")).contains("SIGKEY needs exactly one keygrip")
+        );
+        assert!(denied(&mut session, &format!("SIGKEY {B}\textra\n")).contains("needs exactly one keygrip"));
+        assert!(denied(&mut session, "PKSIGN\n").contains("needs a key selected"));
+        // A denied command is never asked for: the key list comes first.
+        let mut listed = open(GpgPolicy {
+            sign: true,
+            decrypt: true,
+            keys: Some(vec![A.to_owned()]),
+            confirm_sign: true,
+            confirm_decrypt: true,
+        });
+        assert!(matches!(listed.client_unit(b"PKDECRYPT\n").unwrap(), UnitAction::Deny(_)));
+        forwards(&mut listed, &format!("SETKEY {A}\n"), "OK\n");
+        assert_eq!(
+            listed.client_unit(b"PKDECRYPT\n").unwrap(),
+            UnitAction::NeedsApproval { operation: GpgOperation::Decrypt, keygrip: Some(A.to_owned()) }
+        );
+        // An approval for decrypt does not carry over to sign.
+        assert!(matches!(
+            listed.client_unit_approved(b"PKSIGN\n", true).unwrap(),
+            UnitAction::NeedsApproval { operation: GpgOperation::Sign, .. }
+        ));
     }
 
     #[test]

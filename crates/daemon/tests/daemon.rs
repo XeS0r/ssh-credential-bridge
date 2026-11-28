@@ -3,7 +3,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::{Daemon, FakeAgent, Host, eventually, extension, list, script, send_bind, short_tempdir};
 use credential_bridge_proto::agent::{ExtensionReply, Message};
@@ -1473,4 +1473,145 @@ fn gpg_keys_through_the_worker() {
     assert_eq!(input(format!("SIGKEY {GRIP_A}\n")), "OK\n");
     assert_eq!(input("PKSIGN\n".into()), "D (7:sig-val)\nOK\n");
     s.daemon.wait_for_audit_all(&[r#""command":"SIGKEY""#, r#""outcome":"denied""#]);
+}
+
+/// An askpass that writes each prompt to `prompts` (separated by `--`) and allows,
+/// unless the prompt mentions `deny`.
+fn recording_askpass(dir: &Path) -> (PathBuf, PathBuf) {
+    let prompts = dir.join("prompts");
+    let askpass = dir.join("askpass");
+    script(
+        &askpass,
+        &format!(
+            "printf '%s\\n--\\n' \"$1\" >> {}\ncase \"$1\" in *deny*) exit 1;; esac\nexit 0",
+            prompts.display()
+        ),
+    );
+    (askpass, prompts)
+}
+
+/// The prompts the recording askpass saw.
+fn prompts(path: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.split("\n--\n").filter(|prompt| !prompt.is_empty()).map(str::to_owned).collect()
+}
+
+/// `{ key = …, confirm = "always" }`: only that key asks, every time; the hop shares the
+/// server's approvals with `hops.confirm = "shared"`.
+#[test]
+fn confirm_per_key_and_shared_hops() {
+    let dir_for_script = short_tempdir();
+    let (askpass, prompt_file) = recording_askpass(dir_for_script.path());
+    let s = setup_with(CONFIG, &[("DISPLAY", ":0"), ("SSH_ASKPASS", askpass.to_str().unwrap())]);
+    let fingerprint = credential_bridge_config::key_fingerprint(&s.a.key.key_blob).unwrap();
+    let text = std::fs::read_to_string(&s.daemon.config).unwrap().replace(
+        "ssh = { keys = [\"b\"] }",
+        &format!("ssh = {{ keys = [{{ upstream = \"b\", confirm = \"1h\" }}, {{ key = \"{fingerprint}\", confirm = \"always\" }}] }}"),
+    );
+    let text = text.replace("hops = { ssh = false,", "hops = { confirm = \"shared\", ssh = true,");
+    std::fs::write(&s.daemon.config, text).unwrap();
+    assert!(matches!(control(&s.daemon, &control::Request::Reload), control::Response::Reloaded));
+    let signed = |forward: &mut credential_bridge_proto::agent::AgentClient<UnixStream>,
+                  agent: &FakeAgent| {
+        forward.request(&sign_request(&agent.key.key_blob)).unwrap()
+            == Message::SignResponse { signature: agent.signature.clone() }
+    };
+    let mut forward = server_client(&s, b"session-per-key");
+    assert!(signed(&mut forward, &s.a), "{}", s.daemon.log_text());
+    assert!(signed(&mut forward, &s.a));
+    assert_eq!(prompts(&prompt_file).len(), 2, "always: a dialog for every signature with a");
+    assert!(signed(&mut forward, &s.b));
+    assert!(signed(&mut forward, &s.b));
+    assert_eq!(prompts(&prompt_file).len(), 3, "1h for the upstream b: once");
+    // A hop behind the server: the approval for b is shared, the dialog still says hop.
+    assert!(send_bind(&mut forward, Host::new().bind(b"session-hop-shared", true)));
+    assert!(signed(&mut forward, &s.b));
+    assert_eq!(prompts(&prompt_file).len(), 3, "shared with the hop");
+    assert!(signed(&mut forward, &s.a));
+    let all = prompts(&prompt_file);
+    assert!(all[3].contains("From: a host behind this server (hop)"), "{}", all[3]);
+    assert!(all[3].starts_with("Allow an ssh signature?"), "{}", all[3]);
+}
+
+/// `confirm` of a source and a rule: a dialog before the token goes out, remembered per
+/// repository or per owner; a denial reaches no source.
+#[test]
+fn confirm_git_tokens() {
+    let dir_for_script = short_tempdir();
+    let (askpass, prompt_file) = recording_askpass(dir_for_script.path());
+    let config = CONFIG
+        .replace("token = \"cmd:printf forgejo-token\"", "token = \"cmd:printf forgejo-token\"\nconfirm = \"1h\"")
+        .replace(
+            "url = \"https://git.example.com/*\"\nsource = \"helper\"",
+            "url = \"https://git.example.com/*\"\nsource = \"helper\"\nconfirm = { for = \"1h\", remember = \"owner\" }",
+        );
+    let s = setup_with(&config, &[("DISPLAY", ":0"), ("SSH_ASKPASS", askpass.to_str().unwrap())]);
+    let mut forward = server_client(&s, b"session-token-confirm");
+    let mut token = |host: &str, path: &str| match git_reply(extension(
+        &mut forward,
+        ext::GIT_CREDENTIAL,
+        &git_get(host, path),
+    )) {
+        GitReply::Credential(credential) => Some(credential.password.unwrap().expose().to_owned()),
+        GitReply::Denied(reason) => {
+            assert!(reason.contains("not approved"), "{reason}");
+            None
+        }
+        other => panic!("{other:?}"),
+    };
+    // The source's confirm, per repository.
+    assert_eq!(token("git.example.org", "o/r").as_deref(), Some("forgejo-token"), "{}", s.daemon.log_text());
+    assert_eq!(token("git.example.org", "o/r").as_deref(), Some("forgejo-token"));
+    assert_eq!(prompts(&prompt_file).len(), 1);
+    assert_eq!(token("git.example.org", "o/other").as_deref(), Some("forgejo-token"));
+    assert_eq!(prompts(&prompt_file).len(), 2, "another repository asks again");
+    let first = &prompts(&prompt_file)[0];
+    assert!(first.starts_with("Allow a git token?"), "{first}");
+    assert!(first.contains("Token for: https://git.example.org/o/r, source forgejo"), "{first}");
+    // The rule's confirm, per owner.
+    assert_eq!(token("git.example.com", "team/one").as_deref(), Some("helper-pass"));
+    assert_eq!(token("git.example.com", "team/two").as_deref(), Some("helper-pass"));
+    assert_eq!(prompts(&prompt_file).len(), 3, "one approval for the owner team");
+    assert!(prompts(&prompt_file)[2].contains(
+        "Token for: https://git.example.com/team/* (owner, rule https://git.example.com/*), source helper"
+    ));
+    // Denied: nothing from the source, nothing remembered.
+    assert_eq!(token("git.example.com", "deny/x"), None);
+    assert_eq!(token("git.example.com", "deny/x"), None);
+    assert_eq!(prompts(&prompt_file).len(), 5, "a denial is not remembered");
+    s.daemon.wait_for_audit(r#""outcome":"denied: not approved""#);
+}
+
+/// `gpg.confirm`: the worker asks the core before PKSIGN; allowed goes through, denied
+/// never reaches gpg-agent.
+#[test]
+fn confirm_gpg_signatures() {
+    let dir_for_script = short_tempdir();
+    let (askpass, prompt_file) = recording_askpass(dir_for_script.path());
+    let config = CONFIG.replace(
+        "gpg = [\"sign\"]",
+        &format!("gpg = {{ allow = [\"sign\"], keys = [\"{GRIP_A}\", \"{GRIP_B}\"], confirm = \"always\" }}"),
+    );
+    let s = setup_with(&config, &[("DISPLAY", ":0"), ("SSH_ASKPASS", askpass.to_str().unwrap())]);
+    fake_gpg_agent(&s.dir.path().join("gpg-agent.sock"));
+    let mut forward = server_client(&s, b"session-gpg-confirm");
+    assert!(matches!(gpg(&mut forward, GpgRequest::Open), GpgReply::Opened(_)), "{}", s.daemon.log_text());
+    let mut input = |line: String| match gpg(&mut forward, GpgRequest::Input(line.into_bytes().into())) {
+        GpgReply::Output(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        other => panic!("{other:?}"),
+    };
+    // No key selected: refused without a dialog (with a key list "key not allowed"
+    // answers first; the session tests cover the case without one).
+    assert!(input("PKSIGN\n".into()).starts_with("ERR 67109115 Forbidden <credential-bridge: PKSIGN "));
+    assert!(prompts(&prompt_file).is_empty());
+    assert_eq!(input(format!("SIGKEY {GRIP_A}\n")), "OK\n");
+    assert_eq!(input("PKSIGN\n".into()), "D (7:sig-val)\nOK\n");
+    let all = prompts(&prompt_file);
+    assert_eq!(all.len(), 1);
+    assert!(all[0].starts_with("Allow a gpg signature?"), "{}", all[0]);
+    assert!(all[0].contains(&format!("Key: keygrip {GRIP_A}")), "{}", all[0]);
+    // The askpass denies prompts that mention "deny": none here, so use another script.
+    script(&prompt_file.with_file_name("askpass"), "exit 1");
+    assert_eq!(input("PKSIGN\n".into()), "ERR 67109115 Forbidden <credential-bridge: PKSIGN not approved>\n");
+    s.daemon.wait_for_audit_all(&[r#""command":"PKSIGN""#, r#""outcome":"denied""#]);
 }

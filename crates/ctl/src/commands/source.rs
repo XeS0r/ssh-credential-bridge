@@ -28,11 +28,15 @@ pub fn source(ctx: &Context, command: &SourceCommand, report: &mut Report) -> an
         }
         SourceCommand::Add(add) => {
             let (name, new, cache, write) = new_source(add)?;
+            let confirm = super::profile::confirm_setting(confirm_args(add))?;
             let summary = format!("[source.{name}] added");
             let applied = apply(ctx, write.dry_run, report, &summary, |doc| {
                 doc.add_source(name, &new)?;
                 if !cache {
                     doc.set_source_cache(name, false)?;
+                }
+                if let Some(confirm) = &confirm {
+                    doc.set_source_confirm(name, Some(confirm))?;
                 }
                 Ok(())
             })?;
@@ -57,13 +61,27 @@ pub fn source(ctx: &Context, command: &SourceCommand, report: &mut Report) -> an
             Ok(())
         }
         SourceCommand::Set(args) => {
-            let user = args.user.as_deref().filter(|_| !args.no_user);
-            let summary = match user {
-                Some(user) => format!("[source.{}] user = {user}", args.name),
-                None => format!("[source.{}] user removed: the account active in gh", args.name),
-            };
+            let confirm = super::profile::confirm_setting(&args.confirm)?;
+            let mut changes = Vec::new();
+            match (&args.user, args.no_user) {
+                (Some(user), _) => changes.push(format!("user = {user}")),
+                (None, true) => changes.push("user removed: the account active in gh".to_owned()),
+                (None, false) => {}
+            }
+            if confirm.is_some() {
+                changes.push("confirm set".to_owned());
+            } else if args.no_confirm {
+                changes.push("confirm removed".to_owned());
+            }
+            let summary = format!("[source.{}] {}", args.name, changes.join(", "));
             let applied = apply(ctx, args.write.dry_run, report, &summary, |doc| {
-                doc.set_source_user(&args.name, user)
+                if args.user.is_some() || args.no_user {
+                    doc.set_source_user(&args.name, args.user.as_deref())?;
+                }
+                if confirm.is_some() || args.no_confirm {
+                    doc.set_source_confirm(&args.name, confirm.as_ref())?;
+                }
+                Ok(())
             })?;
             if let Some(applied) = applied.filter(|_| !args.write.dry_run) {
                 test_after_add(ctx, &applied.config, &args.name, report);
@@ -97,6 +115,17 @@ fn new_source(add: &SourceAddCommand) -> anyhow::Result<(&str, NewSource, bool, 
             (&args.name, NewSource::Helper { helper: args.helper.clone() }, true, args.write)
         }
     })
+}
+
+/// The `--confirm` options of a `source add` form.
+fn confirm_args(add: &SourceAddCommand) -> &crate::cli::ConfirmArgs {
+    match add {
+        SourceAddCommand::Github(args) => &args.confirm,
+        SourceAddCommand::Gitlab(args) | SourceAddCommand::Forgejo(args) | SourceAddCommand::Gitea(args) => {
+            &args.confirm
+        }
+        SourceAddCommand::Helper(args) => &args.confirm,
+    }
 }
 
 /// `source add github`: the options that belong to `--auth`, and no others.
@@ -378,6 +407,7 @@ mod tests {
             app_name: None,
             public: false,
             write: WriteArgs::default(),
+            confirm: Default::default(),
         }
     }
 
@@ -388,6 +418,7 @@ mod tests {
             token: token.into(),
             no_cache: false,
             write: WriteArgs::default(),
+            confirm: Default::default(),
         }
     }
 
@@ -419,6 +450,8 @@ mod tests {
                 user: user.map(str::to_owned),
                 no_user,
                 write: WriteArgs::default(),
+                confirm: Default::default(),
+                no_confirm: false,
             })
         };
         run(&ctx, set(Some("andre"), false)).unwrap();
@@ -433,6 +466,48 @@ mod tests {
         pat.user = Some("andre".into());
         let error = run(&ctx, SourceCommand::Add(SourceAddCommand::Github(pat))).unwrap_err().to_string();
         assert_eq!(error, "--user is only used with --auth gh");
+    }
+
+    #[test]
+    fn confirm_on_sources() {
+        let (_dir, ctx) = context();
+        write_config(&ctx, TEXT);
+        let mut helper = HelperSourceArgs {
+            name: "mgr".into(),
+            helper: "manager".into(),
+            write: WriteArgs::default(),
+            confirm: Default::default(),
+        };
+        helper.confirm.confirm = Some("1h".into());
+        run(&ctx, SourceCommand::Add(SourceAddCommand::Helper(helper))).unwrap();
+        assert!(
+            text(&ctx).contains("[source.mgr]\ntype = \"helper\"\nhelper = \"manager\"\nconfirm = \"1h\"\n"),
+            "{}",
+            text(&ctx)
+        );
+        let set = |confirm: Option<&str>, remember, no_confirm| {
+            SourceCommand::Set(SourceSetArgs {
+                name: "github".into(),
+                user: None,
+                no_user: false,
+                confirm: crate::cli::ConfirmArgs { confirm: confirm.map(str::to_owned), remember },
+                no_confirm,
+                write: WriteArgs::default(),
+            })
+        };
+        run(&ctx, set(Some("8h"), Some(crate::cli::RememberArg::Rule), false)).unwrap();
+        assert!(
+            text(&ctx).contains("auth = \"gh\"\nconfirm = { for = \"8h\", remember = \"rule\" }\n"),
+            "{}",
+            text(&ctx)
+        );
+        let config = load_config(&ctx).unwrap();
+        assert_eq!(
+            config.sources["github"].confirm.unwrap().remember,
+            credential_bridge_config::Remember::Rule
+        );
+        run(&ctx, set(None, None, true)).unwrap();
+        assert!(text(&ctx).starts_with(TEXT.split("\n\n[profile").next().unwrap()), "{}", text(&ctx));
     }
 
     #[test]
@@ -458,6 +533,7 @@ mod tests {
                 name: "helper".into(),
                 helper: "manager".into(),
                 write: WriteArgs::default(),
+                confirm: Default::default(),
             }),
         ] {
             run(&ctx, SourceCommand::Add(command)).unwrap();
@@ -678,8 +754,12 @@ mod tests {
         );
 
         // A helper has nothing to test.
-        let helper =
-            HelperSourceArgs { name: "mgr".into(), helper: "manager".into(), write: WriteArgs::default() };
+        let helper = HelperSourceArgs {
+            name: "mgr".into(),
+            helper: "manager".into(),
+            write: WriteArgs::default(),
+            confirm: Default::default(),
+        };
         run(&ctx, SourceCommand::Add(SourceAddCommand::Helper(helper))).unwrap();
         assert_eq!(requests.lock().unwrap().last(), Some(&Request::Reload));
     }

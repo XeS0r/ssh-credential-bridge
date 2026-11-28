@@ -1,4 +1,5 @@
-//! Approval dialogs for ssh signatures (`confirm = "8h"` in a profile).
+//! Approval dialogs (`confirm` in a profile, a source or a git rule): for ssh
+//! signatures, git tokens and gpg signing and decrypting.
 //!
 //! The core decides when to ask and remembers answers; this module only shows the
 //! dialog. Linux uses an askpass helper (`SSH_ASKPASS` with
@@ -12,18 +13,67 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+/// What is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApprovalKind {
+    /// An ssh signature.
+    SshSignature,
+    /// A git token.
+    GitToken,
+    /// A gpg signature (`PKSIGN`).
+    GpgSign,
+    /// A gpg decryption (`PKDECRYPT`).
+    GpgDecrypt,
+}
+
+impl ApprovalKind {
+    /// The question that heads the dialog.
+    pub fn question(self) -> &'static str {
+        match self {
+            ApprovalKind::SshSignature => "Allow an ssh signature?",
+            ApprovalKind::GitToken => "Allow a git token?",
+            ApprovalKind::GpgSign => "Allow a gpg signature?",
+            ApprovalKind::GpgDecrypt => "Allow a gpg decryption?",
+        }
+    }
+
+    /// The label of the line naming what is used: the key, or for a token the
+    /// repository (or owner, or rule) and its source.
+    pub fn subject(self) -> &'static str {
+        match self {
+            ApprovalKind::GitToken => "Token for",
+            _ => "Key",
+        }
+    }
+
+    /// What a remembered approval covers besides server, process and origin.
+    fn covers(self) -> &'static str {
+        match self {
+            ApprovalKind::GitToken => "the repositories named above",
+            ApprovalKind::SshSignature => "key",
+            ApprovalKind::GpgSign | ApprovalKind::GpgDecrypt => "key and operation",
+        }
+    }
+}
+
 /// What the dialog shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRequest {
+    /// What is asked for.
+    pub kind: ApprovalKind,
     /// The server, from the bind that selected it (`buildserver`), or `local` for
     /// `agent.sock`.
     pub server: String,
-    /// The key: `SHA256:…` fingerprint and comment.
+    /// What is used: for ssh the `SHA256:…` fingerprint and comment, for gpg the
+    /// keygrip, for git the repository (or owner, or rule) and the source.
     pub key: String,
     /// The local process from the peer check (`ssh`), if known.
     pub process: Option<String>,
     /// Whether the request comes from a hop: a host behind the server.
     pub hop: bool,
+    /// Whether an approval also covers the hosts behind the server
+    /// (`hops.confirm = "shared"`), or the other way round.
+    pub shared: bool,
     /// How long an approval will be remembered, shown in the text; `None` if it is not
     /// remembered.
     pub remember: Option<Duration>,
@@ -284,15 +334,23 @@ pub fn system_dialog() -> Result<Box<dyn ApprovalDialog>, ApprovalError> {
 pub fn prompt_text(request: &ApprovalRequest) -> String {
     let process = request.process.as_deref().map(one_line).unwrap_or_else(|| "an unknown process".to_owned());
     let via = if request.hop { "a host behind this server (hop)" } else { "the server itself" };
+    let subject = request.kind.subject();
     let remember = match request.remember {
+        Some(duration) if request.shared => format!(
+            "If you allow, this is remembered for {} for this server and the hosts behind it, {} and process.",
+            format_duration(duration),
+            request.kind.covers(),
+        ),
         Some(duration) => format!(
-            "If you allow, this is remembered for {} for this server, key, process and origin.",
-            format_duration(duration)
+            "If you allow, this is remembered for {} for this server, {}, process and origin.",
+            format_duration(duration),
+            request.kind.covers(),
         ),
         None => "This answer is not remembered.".to_owned(),
     };
     format!(
-        "Allow an ssh signature?\n\nServer: {}\nFrom: {via}\nKey: {}\nRequested by: {process}\n\n{remember}",
+        "{}\n\nServer: {}\nFrom: {via}\n{subject}: {}\nRequested by: {process}\n\n{remember}",
+        request.kind.question(),
         one_line(&request.server),
         one_line(&request.key),
     )
@@ -329,10 +387,12 @@ mod tests {
 
     fn request() -> ApprovalRequest {
         ApprovalRequest {
+            kind: ApprovalKind::SshSignature,
             server: "buildserver".to_owned(),
             key: "SHA256:abc user@laptop".to_owned(),
             process: Some("ssh".to_owned()),
             hop: false,
+            shared: false,
             remember: Some(Duration::from_secs(8 * 3600)),
         }
     }
@@ -368,6 +428,33 @@ mod tests {
         assert!(text.contains("From: the server itself"));
         let unknown = prompt_text(&ApprovalRequest { process: None, ..request() });
         assert!(unknown.contains("Requested by: an unknown process"));
+    }
+
+    #[test]
+    fn prompt_names_the_kind() {
+        let git = ApprovalRequest {
+            kind: ApprovalKind::GitToken,
+            key: "github.com/my-org/* (source gh-work)".to_owned(),
+            ..request()
+        };
+        let text = prompt_text(&git);
+        assert!(text.starts_with("Allow a git token?\n"), "{text}");
+        assert!(text.contains("\nToken for: github.com/my-org/* (source gh-work)\n"), "{text}");
+        assert!(text.contains("for this server, the repositories named above, process"), "{text}");
+        let sign = prompt_text(&ApprovalRequest { kind: ApprovalKind::GpgSign, ..request() });
+        assert!(sign.starts_with("Allow a gpg signature?\n") && sign.contains("\nKey: "), "{sign}");
+        let decrypt = prompt_text(&ApprovalRequest { kind: ApprovalKind::GpgDecrypt, ..request() });
+        assert!(decrypt.starts_with("Allow a gpg decryption?\n"), "{decrypt}");
+        assert!(prompt_text(&request()).starts_with("Allow an ssh signature?\n"));
+    }
+
+    #[test]
+    fn prompt_says_when_hops_share_the_approval() {
+        let shared = prompt_text(&ApprovalRequest { shared: true, hop: true, ..request() });
+        assert!(shared.contains("for this server and the hosts behind it, key and process."), "{shared}");
+        assert!(shared.contains("From: a host behind this server (hop)"), "{shared}");
+        let once = prompt_text(&ApprovalRequest { shared: true, remember: None, ..request() });
+        assert!(once.contains("This answer is not remembered."), "{once}");
     }
 
     #[test]

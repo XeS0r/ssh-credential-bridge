@@ -446,6 +446,7 @@ mod tests {
             app_name: None,
             public: false,
             write: WriteArgs::default(),
+            confirm: Default::default(),
         }
     }
 

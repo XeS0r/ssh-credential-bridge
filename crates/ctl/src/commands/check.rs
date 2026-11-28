@@ -238,6 +238,23 @@ pub(crate) fn unregistered_line(config: &Config) -> Line {
     if matches!(&profile.ssh, Some(ssh) if ssh.confirm == Confirm::Never) && keys != "no keys" {
         loose.push("confirm = \"never\" lets any server you have not added sign without asking");
     }
+    // An entry's own confirm wins over ssh.confirm.
+    let never: Vec<String> = profile
+        .ssh
+        .iter()
+        .flat_map(|ssh| &ssh.entry_confirm)
+        .filter(|(_, confirm)| *confirm == Confirm::Never)
+        .map(|(entry, _)| entry.to_string())
+        .collect();
+    let entry_warning = (!never.is_empty()).then(|| {
+        format!(
+            "confirm = \"never\" for {} lets any server you have not added sign with it without asking",
+            never.join(", ")
+        )
+    });
+    if let Some(warning) = &entry_warning {
+        loose.push(warning);
+    }
     if loose.is_empty() {
         Line::ok("unregistered", detail)
     } else {
@@ -1282,6 +1299,21 @@ profile = "build"
         assert_eq!(line.status, Status::Warn);
         assert!(line.detail.contains("keys = \"all\" shows every key"), "{}", line.detail);
         assert!(line.detail.contains("confirm = \"never\" lets"), "{}", line.detail);
+    }
+    /// An entry of profile.unregistered with confirm = "never" is warned about: it wins
+    /// over ssh.confirm.
+    #[test]
+    fn unregistered_entry_confirm_never_is_warned() {
+        let (_dir, ctx) = context();
+        let config = Config::parse(
+            "version = 2\n[agent]\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n\
+             [profile.unregistered]\nssh = { keys = [{ upstream = \"fido\", confirm = \"never\" }] }\n",
+            &ctx.paths,
+        )
+        .unwrap();
+        let line = unregistered_line(&config);
+        assert_eq!(line.status, Status::Warn, "{line:?}");
+        assert!(line.detail.contains("confirm = \"never\" for fido lets any server"), "{}", line.detail);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! `profile add|list|show|set|remove` and `profile rule add|list|remove`.
 
 use anyhow::{Context as _, bail};
-use credential_bridge_config::edit::{NewRule, ProfileKey, ProfileSetting};
+use credential_bridge_config::edit::{ConfirmSetting, NewRule, ProfileKey, ProfileSetting, parse_unset};
 use credential_bridge_config::{Config, KeyEntry, KeySelection, Profile, SourceKind, UNREGISTERED_PROFILE};
 use credential_bridge_proto::ipc::control::{KeyInfo, Request, Response};
 use credential_bridge_proto::ipc::git::TokenScope;
@@ -12,8 +12,8 @@ use super::github_app::parse_permission_list;
 use super::server::profile_text;
 use super::{Context, gpg_keys, load_config};
 use crate::cli::{
-    NameArg, NameWriteArgs, PerArg, ProfileAddArgs, ProfileCommand, ProfileSetArgs, RuleAddArgs, RuleCommand,
-    RuleRemoveArgs,
+    ConfirmArgs, NameArg, NameWriteArgs, PerArg, ProfileAddArgs, ProfileCommand, ProfileSetArgs, RememberArg,
+    RuleAddArgs, RuleCommand, RuleRemoveArgs,
 };
 use crate::report::Report;
 
@@ -58,6 +58,14 @@ fn settings(ctx: &Context, name: &str, values: &[String]) -> anyhow::Result<Vec<
     values
         .iter()
         .map(|value| {
+            if let Some(rest) = value.trim_start().strip_prefix("ssh.confirm[")
+                && let Some((entry, when)) = rest.rsplit_once("]=")
+            {
+                // The entry takes the forms of ssh.keys (a .pub file, a comment).
+                let mut lookup = || agent_keys.get_or_insert_with(|| agent_key_list(ctx)).clone();
+                let entry = resolve_keys(ctx, entry, &mut lookup)?;
+                return ProfileSetting::parse(&format!("ssh.confirm[{entry}]={when}")).map_err(edit_error);
+            }
             let value = match value.split_once('=') {
                 Some((key, list)) if key.trim() == ProfileKey::SshKeys.name() => {
                     let mut lookup = || agent_keys.get_or_insert_with(|| agent_key_list(ctx)).clone();
@@ -267,26 +275,62 @@ fn profile_add(ctx: &Context, args: &ProfileAddArgs, report: &mut Report) -> any
 /// profile is reported with the warnings of `check`.
 fn profile_set(ctx: &Context, args: &ProfileSetArgs, report: &mut Report) -> anyhow::Result<()> {
     let settings = settings(ctx, &args.name, &args.settings)?;
-    let unset: Vec<ProfileKey> = args
+    let mut agent_keys = None;
+    let unset: Vec<(ProfileKey, Option<String>)> = args
         .unset
         .iter()
-        .map(|key| key.parse::<ProfileKey>().map_err(edit_error))
+        .map(|text| {
+            // ssh.confirm[ENTRY]: the entry takes the forms of ssh.keys.
+            let text = match text.trim().strip_prefix("ssh.confirm[").and_then(|rest| rest.strip_suffix(']'))
+            {
+                Some(entry) => {
+                    let mut lookup = || agent_keys.get_or_insert_with(|| agent_key_list(ctx)).clone();
+                    format!("ssh.confirm[{}]", resolve_keys(ctx, entry, &mut lookup)?)
+                }
+                None => text.clone(),
+            };
+            parse_unset(&text).map_err(edit_error)
+        })
         .collect::<anyhow::Result<_>>()?;
     if settings.is_empty() && unset.is_empty() {
         bail!("nothing to set: give KEY=VALUE or --unset KEY (see credential-bridge-ctl profile set --help)");
     }
-    if let Some(key) = unset.iter().find(|key| settings.iter().any(|setting| setting.key() == **key)) {
-        bail!("{} is both set and unset", key.name());
+    // The same key, or a part of what is unset (`gpg.confirm.sign` and `--unset
+    // gpg.confirm`): unsets run after sets and would take the new value away again.
+    let conflicts = |setting: &ProfileSetting, key: ProfileKey, entry: Option<&str>| {
+        let (set, unset) = (setting.key(), key);
+        (set == unset && setting.entry() == entry)
+            || (entry.is_none() && set != unset && set.name().starts_with(&format!("{}.", unset.name())))
+            || (set == ProfileKey::SshConfirmEntry && unset == ProfileKey::SshKeys)
+    };
+    for (key, entry) in &unset {
+        if let Some(setting) = settings.iter().find(|setting| conflicts(setting, *key, entry.as_deref())) {
+            let set = match setting.entry() {
+                Some(entry) => format!("ssh.confirm[{entry}]"),
+                None => setting.key().name().to_owned(),
+            };
+            let unset = match entry {
+                Some(entry) => format!("ssh.confirm[{entry}]"),
+                None => key.name().to_owned(),
+            };
+            if set == unset {
+                bail!("{set} is both set and unset");
+            }
+            bail!("{set} is set and {unset} unset in one command; the unset would remove it again");
+        }
     }
     let mut changed: Vec<String> = args.settings.clone();
-    changed.extend(unset.iter().map(|key| format!("{} unset", key.name())));
+    changed.extend(args.unset.iter().map(|key| format!("{key} unset")));
     let summary = format!("[profile.{}] {}", args.name, changed.join(", "));
     let applied = apply(ctx, args.write.dry_run, report, &summary, |doc| {
         for setting in &settings {
             doc.set_profile(&args.name, setting)?;
         }
-        for key in &unset {
-            doc.unset_profile(&args.name, *key)?;
+        for (key, entry) in &unset {
+            match entry {
+                Some(entry) => doc.unset_entry_confirm(&args.name, entry)?,
+                None => doc.unset_profile(&args.name, *key)?,
+            }
         }
         Ok(())
     })?;
@@ -308,6 +352,20 @@ fn rule(ctx: &Context, command: &RuleCommand, report: &mut Report) -> anyhow::Re
             report.show(&rule_table(&config, profile));
             Ok(())
         }
+        RuleCommand::Set(args) => {
+            let confirm = confirm_setting(&args.confirm)?;
+            let summary = match &confirm {
+                Some(_) => format!("[[profile.{}.git]] {} confirm set", args.profile, args.url),
+                None => format!(
+                    "[[profile.{}.git]] {} confirm removed: the source's applies",
+                    args.profile, args.url
+                ),
+            };
+            apply(ctx, args.write.dry_run, report, &summary, |doc| {
+                doc.set_rule_confirm(&args.profile, &args.url, confirm.as_ref())
+            })?;
+            Ok(())
+        }
         RuleCommand::Remove(RuleRemoveArgs { profile, url, write }) => {
             let summary = format!("[[profile.{profile}.git]] {url} removed");
             apply(ctx, write.dry_run, report, &summary, |doc| doc.remove_rule(profile, url))?;
@@ -326,12 +384,23 @@ fn rule_add(ctx: &Context, args: &RuleAddArgs, report: &mut Report) -> anyhow::R
             PerArg::Repo => TokenScope::Repo,
             PerArg::Owner => TokenScope::Owner,
         }),
+        confirm: confirm_setting(&args.confirm)?,
     };
     let summary = format!("[[profile.{}.git]] {} -> {} added", args.profile, args.url, args.source);
     apply(ctx, args.write.dry_run, report, &summary, |doc| {
         doc.add_rule(&args.profile, &rule, args.before.as_deref())
     })?;
     Ok(())
+}
+
+/// `--confirm` and `--remember` as a checked setting; `None` without `--confirm`.
+pub(crate) fn confirm_setting(args: &ConfirmArgs) -> anyhow::Result<Option<ConfirmSetting>> {
+    args.confirm
+        .as_deref()
+        .map(|confirm| {
+            ConfirmSetting::parse(confirm, args.remember.map(RememberArg::as_str)).map_err(edit_error)
+        })
+        .transpose()
 }
 
 /// Profile `name`, including `unregistered`.
@@ -445,7 +514,7 @@ fn rule_table(config: &Config, profile: &Profile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::WriteArgs;
+    use crate::cli::{RuleSetArgs, WriteArgs};
     use crate::commands::test_support::{context, test_key, write_config};
 
     const TEXT: &str = "version = 2\n\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n\n\
@@ -475,6 +544,7 @@ mod tests {
             per: None,
             before: None,
             write: WriteArgs::default(),
+            confirm: Default::default(),
         }))
     }
 
@@ -649,6 +719,74 @@ mod tests {
         );
         let config = load_config(&ctx).unwrap();
         assert_eq!(config.profiles["signer"].gpg.keys.as_deref(), Some(&[grip][..]));
+    }
+
+    #[test]
+    fn confirm_for_entries_and_rules() {
+        let (dir, ctx) = context();
+        write_config(&ctx, TEXT);
+        // A .pub file names the entry, as in ssh.keys.
+        std::fs::write(dir.path().join("work.pub"), format!("{} me@work\n", test_key(2))).unwrap();
+        let grip = fingerprint(2);
+        run(&ctx, set("build", &[&format!("ssh.keys=fido,{grip}")], &[])).unwrap();
+        run(&ctx, set("build", &["ssh.confirm[~/work.pub]=always", "ssh.confirm[fido]=8h"], &[])).unwrap();
+        assert!(
+            text(&ctx).contains(&format!(
+                "keys = [{{ upstream = \"fido\", confirm = \"8h\" }}, {{ key = \"{grip}\", confirm = \"always\" }}]"
+            )),
+            "{}",
+            text(&ctx)
+        );
+        let error = format!(
+            "{:#}",
+            run(&ctx, set("build", &["ssh.confirm[fido]=8h"], &["ssh.confirm[fido]"])).unwrap_err()
+        );
+        assert!(error.contains("ssh.confirm[fido] is both set and unset"), "{error}");
+        // A part of what is unset: the unset would take it away again.
+        for (settings, unset, hint) in [
+            (&["ssh.confirm[fido]=8h"][..], &["ssh.keys"][..], "ssh.confirm[fido] is set and ssh.keys unset"),
+            (
+                &["gpg.confirm.sign=always"][..],
+                &["gpg.confirm"][..],
+                "gpg.confirm.sign is set and gpg.confirm unset",
+            ),
+            (
+                &["gpg.keys=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"][..],
+                &["gpg"][..],
+                "gpg.keys is set and gpg unset",
+            ),
+        ] {
+            let error = format!("{:#}", run(&ctx, set("build", settings, unset)).unwrap_err());
+            assert!(error.contains(hint), "{error}");
+        }
+        run(&ctx, set("build", &[], &["ssh.confirm[~/work.pub]", "ssh.confirm[fido]"])).unwrap();
+        assert!(text(&ctx).contains(&format!("keys = [\"fido\", \"{grip}\"]")), "{}", text(&ctx));
+
+        // Rules: --confirm on add, profile rule set to change or remove it.
+        let mut add = add_rule("build", "https://github.com/x/*", "github");
+        if let ProfileCommand::Rule(RuleCommand::Add(args)) = &mut add {
+            args.confirm = ConfirmArgs { confirm: Some("8h".into()), remember: Some(RememberArg::Owner) };
+        }
+        run(&ctx, add).unwrap();
+        assert!(text(&ctx).contains("confirm = { for = \"8h\", remember = \"owner\" }"), "{}", text(&ctx));
+        let rule_set = |confirm: Option<&str>, remember, no_confirm| {
+            ProfileCommand::Rule(RuleCommand::Set(RuleSetArgs {
+                profile: "build".into(),
+                url: "https://github.com/x/*".into(),
+                confirm: ConfirmArgs { confirm: confirm.map(str::to_owned), remember },
+                no_confirm,
+                write: WriteArgs::default(),
+            }))
+        };
+        run(&ctx, rule_set(Some("always"), None, false)).unwrap();
+        assert!(text(&ctx).contains("source = \"github\"\nconfirm = \"always\"\n"), "{}", text(&ctx));
+        let error =
+            run(&ctx, rule_set(Some("never"), Some(RememberArg::Rule), false)).unwrap_err().to_string();
+        assert!(error.contains("remembers nothing"), "{error}");
+        run(&ctx, rule_set(None, None, true)).unwrap();
+        assert!(!text(&ctx).contains("confirm"), "{}", text(&ctx));
+        let config = load_config(&ctx).unwrap();
+        assert_eq!(config.profiles["build"].git[0].confirm, None);
     }
 
     #[test]

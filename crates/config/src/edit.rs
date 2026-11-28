@@ -15,7 +15,9 @@ use crate::paths::Paths;
 
 mod ops;
 
-pub use ops::{DaemonKey, KeepassxcKey, NewRule, NewSource, ProfileKey, ProfileSetting};
+pub use ops::{
+    ConfirmSetting, DaemonKey, KeepassxcKey, NewRule, NewSource, ProfileKey, ProfileSetting, parse_unset,
+};
 
 /// The host keys [`ConfigDocument::set_server`] writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

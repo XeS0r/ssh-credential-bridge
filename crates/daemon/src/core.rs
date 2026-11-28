@@ -262,7 +262,8 @@ impl Core {
         }
         let approvals_stale = config.profiles != old.profiles
             || config.unregistered != old.unregistered
-            || config.servers != old.servers;
+            || config.servers != old.servers
+            || config.sources != old.sources;
         let stale_tokens = stale_token_sources(&old, &config);
         let config = Arc::new(config);
         self.recognition.rebuild(&config);
@@ -270,7 +271,7 @@ impl Core {
         *crate::sync::write(&self.resolved) = resolved;
         if approvals_stale {
             self.approvals.clear();
-            tracing::info!("profiles or servers changed: remembered approvals are forgotten");
+            tracing::info!("profiles, sources or servers changed: remembered approvals are forgotten");
         }
         tracing::info!("configuration reloaded from {}", self.config_path.display());
         Ok(stale_tokens)
@@ -723,7 +724,7 @@ mod tests {
 
     /// Approvals survive a reload unless a profile or a server changed.
     #[test]
-    fn reload_keeps_approvals_unless_profiles_or_servers_change() {
+    fn reload_keeps_approvals_unless_profiles_sources_or_servers_change() {
         use std::time::Instant;
 
         use crate::approvals::ApprovalKey;
@@ -731,7 +732,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let core = test_core(dir.path());
         let audit = dir.path().join("audit.log");
-        let key = ApprovalKey { server: "box".into(), key: "SHA256:k".into(), process: None, hop: false };
+        let key = ApprovalKey {
+            kind: credential_bridge_platform::approval::ApprovalKind::SshSignature,
+            server: "box".into(),
+            key: "SHA256:k".into(),
+            process: None,
+            hop: false,
+        };
         let approve = || {
             let generation = core.approvals.generation();
             assert!(core.approvals.approve(
@@ -749,12 +756,13 @@ mod tests {
         };
         approve();
         assert!(reload(""), "an equal configuration");
+        assert!(reload("[vault.keepassxc]\ndatabase = \"/db.kdbx\"\n"), "the vault");
+        approve();
         assert!(
-            reload(
-                "[vault.keepassxc]\ndatabase = \"/db.kdbx\"\n[source.s]\ntype = \"helper\"\nhelper = \"h\"\n"
-            ),
-            "vault and sources"
+            !reload("[source.s]\ntype = \"helper\"\nhelper = \"h\"\n"),
+            "a source (its confirm may change)"
         );
+        approve();
         assert!(!reload("[profile.dev]\n"), "a new profile");
         approve();
         assert!(!reload("[profile.dev]\n[profile.unregistered]\nssh = { keys = \"all\" }\n"), "unregistered");

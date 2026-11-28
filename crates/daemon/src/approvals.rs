@@ -1,7 +1,7 @@
-//! Approvals for ssh signatures (`confirm` in a profile).
+//! Approvals (`confirm`): for ssh signatures, git tokens and gpg operations.
 //!
-//! The answer is remembered per (server, key, local process, hop or not) for the
-//! profile's duration. A denial or a dialog error is not remembered. While a dialog for a
+//! The answer is remembered per (kind, server, key or repository, local process, hop or
+//! not) for the configured duration. A denial or a dialog error is not remembered. While a dialog for a
 //! combination is open, further requests for it wait for the same answer. Requests that
 //! must not be remembered (connections without a server bind, which all share one label)
 //! get a dialog of their own every time.
@@ -10,7 +10,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use credential_bridge_platform::approval::{ApprovalAnswer, ApprovalDialog, ApprovalRequest};
+use credential_bridge_config::{Confirm, HopConfirm};
+use credential_bridge_platform::approval::{ApprovalAnswer, ApprovalDialog, ApprovalKind, ApprovalRequest};
 use tokio::sync::watch;
 
 /// How long a dialog may stay open.
@@ -19,13 +20,17 @@ pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(60);
 /// What an approval covers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ApprovalKey {
+    /// What is asked for.
+    pub kind: ApprovalKind,
     /// Server name from the bind, or `local`.
     pub server: String,
-    /// Key fingerprint (`SHA256:…`).
+    /// What is used: the key fingerprint (`SHA256:…`), the gpg keygrip, or for a git
+    /// token the repository, owner or rule with the source.
     pub key: String,
     /// Local process name (from the peer pid), if known.
     pub process: Option<String>,
-    /// Whether the request comes from a hop behind the server.
+    /// Whether the request comes from a hop behind the server; always `false` with
+    /// `hops.confirm = "shared"`, so one approval covers both.
     pub hop: bool,
 }
 
@@ -114,10 +119,12 @@ pub async fn confirm(
     cache: &ApprovalCache,
     dialog: Arc<dyn ApprovalDialog>,
     key: ApprovalKey,
+    from_hop: bool,
+    shared: bool,
     remember: Option<Duration>,
 ) -> bool {
     let Some(remember) = remember else {
-        return show(dialog, &key, None).await;
+        return show(dialog, &key, from_hop, shared, None).await;
     };
     loop {
         if cache.is_approved(&key, Instant::now()) {
@@ -145,7 +152,7 @@ pub async fn confirm(
             }
             Err(sender) => {
                 let guard = PendingGuard { cache, key: key.clone(), sender };
-                return ask(cache, dialog, guard, remember).await;
+                return ask(cache, dialog, guard, from_hop, shared, remember).await;
             }
         }
     }
@@ -160,10 +167,12 @@ async fn ask(
     cache: &ApprovalCache,
     dialog: Arc<dyn ApprovalDialog>,
     guard: PendingGuard<'_>,
+    from_hop: bool,
+    shared: bool,
     remember: Duration,
 ) -> bool {
     let generation = cache.generation();
-    let allowed = show(dialog, &guard.key, Some(remember)).await;
+    let allowed = show(dialog, &guard.key, from_hop, shared, Some(remember)).await;
     if allowed && !cache.approve(guard.key.clone(), Instant::now(), remember, generation) {
         tracing::info!("approval not remembered: approvals were cleared while the dialog was open");
     }
@@ -172,12 +181,20 @@ async fn ask(
 }
 
 /// Shows the dialog for `key` and returns whether the user allowed.
-async fn show(dialog: Arc<dyn ApprovalDialog>, key: &ApprovalKey, remember: Option<Duration>) -> bool {
+async fn show(
+    dialog: Arc<dyn ApprovalDialog>,
+    key: &ApprovalKey,
+    from_hop: bool,
+    shared: bool,
+    remember: Option<Duration>,
+) -> bool {
     let request = ApprovalRequest {
+        kind: key.kind,
         server: key.server.clone(),
         key: key.key.clone(),
         process: key.process.clone(),
-        hop: key.hop,
+        hop: from_hop,
+        shared,
         remember,
     };
     let answer = tokio::task::spawn_blocking(move || dialog.ask(&request, DIALOG_TIMEOUT)).await;
@@ -195,6 +212,35 @@ async fn show(dialog: Arc<dyn ApprovalDialog>, key: &ApprovalKey, remember: Opti
     }
 }
 
+/// Asks for `kind` and `subject` on the connection `ctx` (its local `process`) as
+/// `setting` says; `true` without
+/// a dialog. The answer is remembered only on connections with a server bind (all others
+/// share one label), and apart for hop requests unless the profile has
+/// `hops.confirm = "shared"`. No dialog program counts as a denial. The caller checks the
+/// lock afterwards: the dialog may have been open for a minute.
+pub async fn ask_for(
+    core: &crate::core::Core,
+    ctx: &crate::policy::RequestContext<'_>,
+    process: Option<String>,
+    kind: ApprovalKind,
+    subject: String,
+    setting: Confirm,
+) -> bool {
+    let Some(remember) = setting.dialog() else { return true };
+    let remember = remember.filter(|_| ctx.server_bind == crate::bind::ServerBind::Verified);
+    let shared = ctx.profile.is_some_and(|profile| profile.hops.confirm == HopConfirm::Shared);
+    let dialog = match core.approval_dialog() {
+        Ok(dialog) => dialog,
+        Err(error) => {
+            tracing::warn!("approval needed but no dialog: {error}");
+            return false;
+        }
+    };
+    let key =
+        ApprovalKey { kind, server: ctx.server_label(), key: subject, process, hop: ctx.hop && !shared };
+    confirm(&core.approvals, dialog, key, ctx.hop, shared, remember).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -206,7 +252,13 @@ mod tests {
     #[test]
     fn approvals_expire() {
         let cache = ApprovalCache::default();
-        let key = ApprovalKey { server: "build".into(), key: "SHA256:x".into(), process: None, hop: false };
+        let key = ApprovalKey {
+            kind: ApprovalKind::SshSignature,
+            server: "build".into(),
+            key: "SHA256:x".into(),
+            process: None,
+            hop: false,
+        };
         let now = Instant::now();
         assert!(cache.approve(key.clone(), now, Duration::from_secs(10), cache.generation()));
         assert!(cache.is_approved(&key, now));
@@ -241,6 +293,7 @@ mod tests {
 
     fn key() -> ApprovalKey {
         ApprovalKey {
+            kind: ApprovalKind::SshSignature,
             server: "build".into(),
             key: "SHA256:k".into(),
             process: Some("ssh".into()),
@@ -258,15 +311,15 @@ mod tests {
         let fake = dialog(Some(ApprovalAnswer::Allow), Duration::from_millis(100));
         let remember = Some(Duration::from_secs(60));
         let (a, b) = tokio::join!(
-            confirm(&cache, fake.clone(), key(), remember),
-            confirm(&cache, fake.clone(), key(), remember)
+            confirm(&cache, fake.clone(), key(), false, false, remember),
+            confirm(&cache, fake.clone(), key(), false, false, remember)
         );
         assert!(a && b);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "one dialog for concurrent requests");
-        assert!(confirm(&cache, fake.clone(), key(), remember).await);
+        assert!(confirm(&cache, fake.clone(), key(), false, false, remember).await);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "remembered");
         let other = ApprovalKey { process: Some("git".into()), ..key() };
-        assert!(confirm(&cache, fake.clone(), other, remember).await);
+        assert!(confirm(&cache, fake.clone(), other, false, false, remember).await);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "another process asks again");
     }
 
@@ -275,15 +328,15 @@ mod tests {
         let cache = ApprovalCache::default();
         let deny = dialog(Some(ApprovalAnswer::Deny), Duration::from_millis(50));
         let (a, b) = tokio::join!(
-            confirm(&cache, deny.clone(), key(), Some(Duration::from_secs(60))),
-            confirm(&cache, deny.clone(), key(), Some(Duration::from_secs(60)))
+            confirm(&cache, deny.clone(), key(), false, false, Some(Duration::from_secs(60))),
+            confirm(&cache, deny.clone(), key(), false, false, Some(Duration::from_secs(60)))
         );
         assert!(!a && !b);
         assert_eq!(deny.calls.load(Ordering::SeqCst), 1);
-        assert!(!confirm(&cache, deny.clone(), key(), Some(Duration::from_secs(60))).await);
+        assert!(!confirm(&cache, deny.clone(), key(), false, false, Some(Duration::from_secs(60))).await);
         assert_eq!(deny.calls.load(Ordering::SeqCst), 2);
         let failing = dialog(None, Duration::ZERO);
-        assert!(!confirm(&cache, failing, key(), Some(Duration::from_secs(60))).await);
+        assert!(!confirm(&cache, failing, key(), false, false, Some(Duration::from_secs(60))).await);
         assert!(!cache.is_approved(&key(), Instant::now()));
     }
 
@@ -292,11 +345,11 @@ mod tests {
         let cache = ApprovalCache::default();
         let fake = dialog(Some(ApprovalAnswer::Allow), Duration::ZERO);
         let remember = Some(Duration::from_secs(60));
-        assert!(confirm(&cache, fake.clone(), key(), remember).await);
+        assert!(confirm(&cache, fake.clone(), key(), false, false, remember).await);
         let hop = ApprovalKey { hop: true, ..key() };
-        assert!(confirm(&cache, fake.clone(), hop.clone(), remember).await);
+        assert!(confirm(&cache, fake.clone(), hop.clone(), true, false, remember).await);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "an approval for the server does not cover a hop");
-        assert!(confirm(&cache, fake.clone(), hop, remember).await);
+        assert!(confirm(&cache, fake.clone(), hop, true, false, remember).await);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "the hop approval is remembered");
         let requests = fake.requests.lock().unwrap();
         assert!(!requests[0].hop);
@@ -309,18 +362,18 @@ mod tests {
         let cache = ApprovalCache::default();
         let fake = dialog(Some(ApprovalAnswer::Allow), Duration::from_millis(100));
         let (a, b) = tokio::join!(
-            confirm(&cache, fake.clone(), key(), None),
-            confirm(&cache, fake.clone(), key(), None)
+            confirm(&cache, fake.clone(), key(), false, false, None),
+            confirm(&cache, fake.clone(), key(), false, false, None)
         );
         assert!(a && b);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "no shared dialog");
-        assert!(confirm(&cache, fake.clone(), key(), None).await);
+        assert!(confirm(&cache, fake.clone(), key(), false, false, None).await);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 3, "not remembered");
         assert!(!cache.is_approved(&key(), Instant::now()));
         assert!(fake.requests.lock().unwrap().iter().all(|request| request.remember.is_none()));
         // A remembered approval does not answer an unremembered request either.
         cache.approve(key(), Instant::now(), Duration::from_secs(60), cache.generation());
-        assert!(confirm(&cache, fake.clone(), key(), None).await);
+        assert!(confirm(&cache, fake.clone(), key(), false, false, None).await);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
     }
 
@@ -345,13 +398,13 @@ mod tests {
         let remember = Some(Duration::from_secs(60));
         let asking = {
             let (cache, fake) = (Arc::clone(&cache), fake.clone());
-            tokio::spawn(async move { confirm(&cache, fake, key(), remember).await })
+            tokio::spawn(async move { confirm(&cache, fake, key(), false, false, remember).await })
         };
         let waiting = {
             let (cache, fake) = (Arc::clone(&cache), fake.clone());
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                confirm(&cache, fake, key(), remember).await
+                confirm(&cache, fake, key(), false, false, remember).await
             })
         };
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -360,7 +413,7 @@ mod tests {
         assert!(waiting.await.unwrap());
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "the waiter shared the dialog");
         assert!(!cache.is_approved(&key(), Instant::now()));
-        assert!(confirm(&cache, fake.clone(), key(), remember).await);
+        assert!(confirm(&cache, fake.clone(), key(), false, false, remember).await);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 2, "asked again after the clear");
     }
 }

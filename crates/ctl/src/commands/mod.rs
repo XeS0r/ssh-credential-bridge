@@ -17,6 +17,7 @@ use crate::cli::{Cli, Command, CompletionsArgs, DaemonCommand, GenerateManArgs, 
 use crate::control::{ControlClient, ControlError};
 use crate::report::Report;
 
+mod access;
 mod agent;
 mod change;
 mod check;
@@ -121,6 +122,7 @@ fn dispatch(ctx: &Context, command: Command) -> anyhow::Result<ExitCode> {
         Command::Gpg(GpgCommand::Remove(args)) => done(gpg_remove(ctx, &args, &mut Report::printing())),
         Command::Check(args) => check(ctx, &args),
         Command::Log(args) => done(log(ctx, &args)),
+        Command::Access(args) => done(access::access(ctx, &args, &mut Report::printing())),
         Command::Daemon(DaemonCommand::Alive) | Command::Completions(_) | Command::GenerateMan(_) => {
             unreachable!("handled before paths are discovered")
         }

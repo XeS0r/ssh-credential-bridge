@@ -85,6 +85,72 @@ pub struct NewRule {
     pub permissions: Permissions,
     /// `per`; written only if given.
     pub per: Option<TokenScope>,
+    /// `confirm`; written only if given.
+    pub confirm: Option<ConfirmSetting>,
+}
+
+/// A token `confirm` for [`ConfigDocument::set_source_confirm`] and the rule methods,
+/// checked: `"always"`, `"never"`, a duration, or a duration with `remember`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmSetting {
+    /// `always`, `never` or a duration.
+    confirm: String,
+    /// `owner` or `rule`; `None` for the default `repo`.
+    remember: Option<String>,
+}
+
+impl ConfirmSetting {
+    /// `confirm` (`always`, `never` or a duration) with an optional `remember` (`repo`,
+    /// `owner`, `rule`); `remember = repo` (the default) writes the short form.
+    ///
+    /// Errors: an unknown word or duration, and `remember` with `always` or `never`.
+    pub fn parse(confirm: &str, remember: Option<&str>) -> Result<ConfirmSetting, EditError> {
+        let duration = match confirm {
+            "always" | "never" => false,
+            text => match parse_duration(text) {
+                Ok(_) => true,
+                Err(_) => {
+                    return Err(EditError::Value {
+                        key: "confirm".to_owned(),
+                        message: format!("expected {}", ProfileKey::SshConfirm.expected()),
+                    });
+                }
+            },
+        };
+        let remember = match remember {
+            None | Some("repo") => None,
+            Some(remember @ ("owner" | "rule")) if duration => Some(remember.to_owned()),
+            Some("owner" | "rule") => {
+                return Err(EditError::Value {
+                    key: "remember".to_owned(),
+                    message: format!(
+                        "confirm = {confirm} remembers nothing; remember needs a duration such as 8h"
+                    ),
+                });
+            }
+            Some(_) => {
+                return Err(EditError::Value {
+                    key: "remember".to_owned(),
+                    message: "expected repo, owner or rule".to_owned(),
+                });
+            }
+        };
+        Ok(ConfirmSetting { confirm: confirm.to_owned(), remember })
+    }
+
+    /// The TOML value: the short form, or `{ for = …, remember = … }`.
+    fn value(&self) -> Value {
+        match &self.remember {
+            None => self.confirm.as_str().into(),
+            Some(remember) => {
+                let mut table = InlineTable::new();
+                table.insert("for", self.confirm.as_str().into());
+                table.insert("remember", remember.as_str().into());
+                table.fmt();
+                Value::InlineTable(table)
+            }
+        }
+    }
 }
 
 /// A profile field `profile set` can change.
@@ -106,19 +172,35 @@ pub enum ProfileKey {
     Gpg,
     /// `gpg.keys`: the keygrips; writes the table form `{ allow = […], keys = […] }`.
     GpgKeys,
+    /// `gpg.confirm`: one value for both operations (table form).
+    GpgConfirm,
+    /// `gpg.confirm.sign`.
+    GpgConfirmSign,
+    /// `gpg.confirm.decrypt`.
+    GpgConfirmDecrypt,
+    /// `hops.confirm`.
+    HopsConfirm,
+    /// `ssh.confirm[ENTRY]`: the `confirm` of one entry of `ssh.keys`; the entry is in
+    /// [`ProfileSetting::entry`].
+    SshConfirmEntry,
 }
 
 impl ProfileKey {
     /// Every key, in the order of the documentation.
-    pub const ALL: [ProfileKey; 8] = [
+    pub const ALL: [ProfileKey; 13] = [
         ProfileKey::SshKeys,
         ProfileKey::SshConfirm,
+        ProfileKey::SshConfirmEntry,
         ProfileKey::HopsSsh,
         ProfileKey::HopsGit,
         ProfileKey::HopsGpg,
         ProfileKey::Signing,
+        ProfileKey::HopsConfirm,
         ProfileKey::Gpg,
         ProfileKey::GpgKeys,
+        ProfileKey::GpgConfirm,
+        ProfileKey::GpgConfirmSign,
+        ProfileKey::GpgConfirmDecrypt,
     ];
 
     /// The dotted name, e.g. `ssh.keys`.
@@ -132,6 +214,11 @@ impl ProfileKey {
             ProfileKey::Signing => "signing",
             ProfileKey::Gpg => "gpg",
             ProfileKey::GpgKeys => "gpg.keys",
+            ProfileKey::GpgConfirm => "gpg.confirm",
+            ProfileKey::GpgConfirmSign => "gpg.confirm.sign",
+            ProfileKey::GpgConfirmDecrypt => "gpg.confirm.decrypt",
+            ProfileKey::HopsConfirm => "hops.confirm",
+            ProfileKey::SshConfirmEntry => "ssh.confirm[ENTRY]",
         }
     }
 
@@ -146,12 +233,23 @@ impl ProfileKey {
             ProfileKey::Signing => ("signing", None),
             ProfileKey::Gpg => ("gpg", None),
             ProfileKey::GpgKeys => ("gpg", Some("keys")),
+            ProfileKey::GpgConfirm => ("gpg", Some("confirm")),
+            ProfileKey::GpgConfirmSign | ProfileKey::GpgConfirmDecrypt => ("gpg", Some("confirm")),
+            ProfileKey::HopsConfirm => ("hops", Some("confirm")),
+            ProfileKey::SshConfirmEntry => ("ssh", Some("keys")),
         }
     }
 
     /// Whether `profile.unregistered` may set this key: only `ssh` and `hops.ssh`.
     pub fn allowed_in_unregistered(self) -> bool {
-        matches!(self, ProfileKey::SshKeys | ProfileKey::SshConfirm | ProfileKey::HopsSsh)
+        matches!(
+            self,
+            ProfileKey::SshKeys
+                | ProfileKey::SshConfirm
+                | ProfileKey::SshConfirmEntry
+                | ProfileKey::HopsSsh
+                | ProfileKey::HopsConfirm
+        )
     }
 
     /// The accepted values, for messages.
@@ -166,6 +264,13 @@ impl ProfileKey {
             ProfileKey::Signing => "ssh",
             ProfileKey::Gpg => "sign, decrypt, sign,decrypt or none",
             ProfileKey::GpgKeys => "keygrips (40 hex digits) separated by commas",
+            ProfileKey::GpgConfirm
+            | ProfileKey::GpgConfirmSign
+            | ProfileKey::GpgConfirmDecrypt
+            | ProfileKey::SshConfirmEntry => {
+                "always, never, or a duration such as 8h or 1h30m (at most 365d)"
+            }
+            ProfileKey::HopsConfirm => "separate or shared",
         }
     }
 }
@@ -174,7 +279,8 @@ impl FromStr for ProfileKey {
     type Err = EditError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        ProfileKey::ALL.into_iter().find(|key| key.name() == text).ok_or_else(|| EditError::Value {
+        let keyed = |key: &ProfileKey| *key != ProfileKey::SshConfirmEntry && key.name() == text;
+        ProfileKey::ALL.into_iter().find(keyed).ok_or_else(|| EditError::Value {
             key: text.to_owned(),
             message: format!(
                 "unknown profile key; known keys: {}",
@@ -189,12 +295,43 @@ impl FromStr for ProfileKey {
 pub struct ProfileSetting {
     key: ProfileKey,
     value: Value,
+    /// For [`ProfileKey::SshConfirmEntry`]: the entry of `ssh.keys`, as the
+    /// configuration writes it (an upstream name or `SHA256:…`).
+    entry: Option<String>,
+}
+
+/// The entry in `ssh.confirm[ENTRY]` as the configuration writes it: an upstream name,
+/// or `SHA256:…` (a public key line becomes its fingerprint).
+fn confirm_entry(text: &str) -> Result<String, EditError> {
+    let invalid = |message: String| EditError::Value { key: "ssh.confirm[ENTRY]".to_owned(), message };
+    match KeyEntry::parse(text) {
+        Ok(KeyEntry::Upstream(name)) if valid_name(&name) => Ok(name),
+        Ok(KeyEntry::Upstream(name)) => {
+            Err(invalid(format!("{name:?} is not an upstream name or a SHA256 fingerprint")))
+        }
+        Ok(entry) => Ok(entry.to_string()),
+        Err(message) => Err(invalid(message)),
+    }
+}
+
+/// `KEY` of `--unset KEY`: a profile key, or `ssh.confirm[ENTRY]` with its entry.
+pub fn parse_unset(text: &str) -> Result<(ProfileKey, Option<String>), EditError> {
+    let text = text.trim();
+    if let Some(entry) = text.strip_prefix("ssh.confirm[").and_then(|rest| rest.strip_suffix(']')) {
+        return Ok((ProfileKey::SshConfirmEntry, Some(confirm_entry(entry)?)));
+    }
+    Ok((text.parse()?, None))
 }
 
 impl ProfileSetting {
     /// The key.
     pub fn key(&self) -> ProfileKey {
         self.key
+    }
+
+    /// The entry of `ssh.confirm[ENTRY]`.
+    pub fn entry(&self) -> Option<&str> {
+        self.entry.as_deref()
     }
 
     /// Parses `KEY=VALUE`, e.g. `ssh.keys=fido,yubikey`, `ssh.confirm=8h`, `hops.ssh=false`,
@@ -206,7 +343,17 @@ impl ProfileSetting {
                 message: "expected KEY=VALUE, e.g. ssh.keys=all".to_owned(),
             });
         };
-        let key: ProfileKey = key.trim().parse()?;
+        // `ssh.confirm[ENTRY]=VALUE`: ENTRY may hold `=` (a public key line).
+        let (key, entry, value) = match text.trim_start().strip_prefix("ssh.confirm[") {
+            Some(rest) => {
+                let (entry, value) = rest.rsplit_once("]=").ok_or_else(|| EditError::Value {
+                    key: text.to_owned(),
+                    message: "expected ssh.confirm[ENTRY]=VALUE".to_owned(),
+                })?;
+                (ProfileKey::SshConfirmEntry, Some(confirm_entry(entry)?), value)
+            }
+            None => (key.trim().parse::<ProfileKey>()?, None, value),
+        };
         let value = value.trim();
         let invalid = || EditError::Value {
             key: key.name().to_owned(),
@@ -275,6 +422,20 @@ impl ProfileSetting {
                 }
                 Value::Array(operations)
             }
+            ProfileKey::GpgConfirm
+            | ProfileKey::GpgConfirmSign
+            | ProfileKey::GpgConfirmDecrypt
+            | ProfileKey::SshConfirmEntry => match value {
+                "always" | "never" => value.into(),
+                duration => match parse_duration(duration) {
+                    Ok(_) => duration.into(),
+                    Err(_) => return Err(invalid()),
+                },
+            },
+            ProfileKey::HopsConfirm => match value {
+                "separate" | "shared" => value.into(),
+                _ => return Err(invalid()),
+            },
             ProfileKey::GpgKeys => {
                 let mut keygrips = toml_edit::Array::new();
                 for text in value.split(',').map(str::trim) {
@@ -294,7 +455,7 @@ impl ProfileSetting {
                 Value::Array(keygrips)
             }
         };
-        Ok(ProfileSetting { key, value })
+        Ok(ProfileSetting { key, value, entry })
     }
 }
 
@@ -380,14 +541,222 @@ fn set_gpg(profile: &mut dyn TableLike, name: &str, part: &str, value: Value) ->
     Ok(())
 }
 
-/// Removes `keys` from a profile's `gpg`: every key again. The table form left with only
-/// `allow` goes back to the list form.
-fn unset_gpg_keys(profile: &mut dyn TableLike, name: &str) -> Result<(), EditError> {
+/// The entry of `ssh.keys` an array element stands for: a string, or a table with `key`
+/// or `upstream`.
+fn key_entry_of(value: &Value) -> Option<KeyEntry> {
+    match value {
+        Value::String(text) => KeyEntry::parse(text.value()).ok(),
+        Value::InlineTable(table) => {
+            let text = table.get("key").or_else(|| table.get("upstream"))?.as_str()?;
+            KeyEntry::parse(text).ok()
+        }
+        _ => None,
+    }
+}
+
+/// `value` (a new `ssh.keys` array of strings) with every entry that the profile's
+/// current `ssh.keys` writes as a table (`{ key|upstream = …, confirm = … }`) taken over
+/// as that table, so `ssh.keys=` never drops a per-entry confirm of an entry that stays.
+fn keep_entry_tables(profile: &dyn TableLike, value: Value) -> Value {
+    let Value::Array(new) = value else { return value };
+    let old: Vec<Value> = profile
+        .get("ssh")
+        .and_then(Item::as_table_like)
+        .and_then(|ssh| ssh.get("keys"))
+        .and_then(Item::as_array)
+        .map(|array| array.iter().filter(|value| value.is_inline_table()).cloned().collect())
+        .unwrap_or_default();
+    let mut kept = toml_edit::Array::new();
+    for value in new.iter() {
+        let entry = key_entry_of(value);
+        let table = old.iter().find(|old| entry.is_some() && key_entry_of(old) == entry);
+        let mut value = table.cloned().unwrap_or_else(|| value.clone());
+        value.decor_mut().clear();
+        kept.push_formatted(value);
+    }
+    kept.fmt();
+    Value::Array(kept)
+}
+
+/// Sets `outer.inner` of a profile (`ssh.keys`, …) as [`ConfigDocument::set_profile`]
+/// does for nested keys.
+fn set_nested(
+    profile: &mut dyn TableLike,
+    name: &str,
+    outer: &str,
+    inner: &str,
+    value: Value,
+) -> Result<(), EditError> {
+    if profile.get(outer).is_none() {
+        profile.insert(outer, Item::Value(Value::InlineTable(InlineTable::new())));
+    }
+    let inline = profile.get(outer).is_some_and(Item::is_inline_table);
+    let table = profile
+        .get_mut(outer)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| unsupported(format!("profile.{name}.{outer}")))?;
+    match table.get_mut(inner) {
+        Some(_) => set_value(table, inner, value),
+        None => append_value(table, inner, value, inline),
+    }
+    Ok(())
+}
+
+/// Sets `sign` or `decrypt` of a profile's `gpg.confirm`. A single `confirm = "…"`
+/// becomes `{ sign = …, decrypt = … }` with the other operation keeping its value.
+fn set_gpg_confirm(
+    profile: &mut dyn TableLike,
+    name: &str,
+    part: &str,
+    value: Value,
+) -> Result<(), EditError> {
+    let current = profile
+        .get("gpg")
+        .and_then(Item::as_table_like)
+        .and_then(|gpg| gpg.get("confirm"))
+        .and_then(Item::as_value)
+        .cloned();
+    let mut table = match current {
+        Some(Value::InlineTable(table)) => table,
+        Some(Value::String(both)) => {
+            let mut table = InlineTable::new();
+            let both = both.value().clone();
+            table.insert("sign", both.as_str().into());
+            table.insert("decrypt", both.as_str().into());
+            table
+        }
+        Some(_) => return Err(unsupported(format!("profile.{name}.gpg.confirm"))),
+        None => InlineTable::new(),
+    };
+    let mut value = value;
+    value.decor_mut().clear();
+    match table.get_mut(part) {
+        Some(old) => *old = value,
+        None => {
+            table.insert(part, value);
+        }
+    }
+    table.fmt();
+    set_gpg(profile, name, "confirm", Value::InlineTable(table))
+}
+
+/// Removes `sign` or `decrypt` from a profile's `gpg.confirm` (that operation: no
+/// dialog); a `confirm` left empty goes, and so does a table form left with `allow`.
+fn unset_gpg_confirm(profile: &mut dyn TableLike, name: &str, part: &str) -> Result<(), EditError> {
+    let current = profile
+        .get("gpg")
+        .and_then(Item::as_table_like)
+        .and_then(|gpg| gpg.get("confirm"))
+        .and_then(Item::as_value)
+        .cloned();
+    match current {
+        None => Ok(()),
+        Some(Value::String(both)) => {
+            // The other operation keeps the value.
+            let other = if part == "sign" { "decrypt" } else { "sign" };
+            let mut table = InlineTable::new();
+            table.insert(other, both.value().as_str().into());
+            table.fmt();
+            set_gpg(profile, name, "confirm", Value::InlineTable(table))
+        }
+        Some(Value::InlineTable(mut table)) => {
+            table.remove(part);
+            if table.is_empty() {
+                return unset_gpg_part(profile, name, "confirm");
+            }
+            table.fmt();
+            set_gpg(profile, name, "confirm", Value::InlineTable(table))
+        }
+        Some(_) => Err(unsupported(format!("profile.{name}.gpg.confirm"))),
+    }
+}
+
+/// Sets (`Some`) or removes (`None`) the `confirm` of the entry `entry` (an upstream
+/// name or `SHA256:…`) of a profile's `ssh.keys`: a string entry becomes
+/// `{ key|upstream = …, confirm = … }`, and back when the confirm goes.
+fn set_entry_confirm(
+    profile: &mut dyn TableLike,
+    name: &str,
+    entry: &str,
+    value: Option<Value>,
+) -> Result<(), EditError> {
+    let wanted = KeyEntry::parse(entry)
+        .map_err(|message| EditError::Value { key: "ssh.confirm[ENTRY]".to_owned(), message })?;
+    let location = format!("profile.{name}.ssh.keys");
+    let not_listed = || EditError::Value {
+        key: format!("ssh.confirm[{entry}]"),
+        message: format!("{entry} is not an entry of {location}; add it to ssh.keys first"),
+    };
+    let keys = profile
+        .get_mut("ssh")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|ssh| ssh.get_mut("keys"))
+        .ok_or_else(not_listed)?
+        .as_array_mut()
+        .ok_or_else(not_listed)?;
+    let entry_of = |value: &Value| -> Option<(KeyEntry, String, &'static str)> {
+        match value {
+            Value::String(text) => {
+                let text = text.value().clone();
+                KeyEntry::parse(&text).ok().map(|parsed| {
+                    let field = if matches!(parsed, KeyEntry::Key(_)) { "key" } else { "upstream" };
+                    (parsed, text, field)
+                })
+            }
+            Value::InlineTable(table) => {
+                let (field, text) = match (table.get("key"), table.get("upstream")) {
+                    (Some(text), None) => ("key", text.as_str()?),
+                    (None, Some(text)) => ("upstream", text.as_str()?),
+                    _ => return None,
+                };
+                KeyEntry::parse(text).ok().map(|parsed| (parsed, text.to_owned(), field))
+            }
+            _ => None,
+        }
+    };
+    let found: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| entry_of(value).is_some_and(|(parsed, _, _)| parsed == wanted))
+        .map(|(index, _)| index)
+        .collect();
+    let index = match found.as_slice() {
+        [] => return Err(not_listed()),
+        [index] => *index,
+        several => {
+            return Err(EditError::Value {
+                key: format!("ssh.confirm[{entry}]"),
+                message: format!(
+                    "{entry} is listed {} times in {location}; keep one entry, then set its confirm",
+                    several.len()
+                ),
+            });
+        }
+    };
+    let (_, text, field) = entry_of(keys.get(index).expect("found above")).expect("found above");
+    let replacement = match value {
+        Some(mut value) => {
+            value.decor_mut().clear();
+            let mut table = InlineTable::new();
+            table.insert(field, text.as_str().into());
+            table.insert("confirm", value);
+            table.fmt();
+            Value::InlineTable(table)
+        }
+        None => Value::from(text.as_str()),
+    };
+    keys.replace(index, replacement);
+    Ok(())
+}
+
+/// Removes `part` (`keys` or `confirm`) from a profile's `gpg`. The table form left with
+/// only `allow` goes back to the list form.
+fn unset_gpg_part(profile: &mut dyn TableLike, name: &str, part: &str) -> Result<(), EditError> {
     let inline = profile.get("gpg").is_some_and(Item::is_inline_table);
     let Some(table) = profile.get_mut("gpg").and_then(Item::as_table_like_mut) else {
         return Ok(());
     };
-    remove_value(table, "keys", inline);
+    remove_value(table, part, inline);
     if table.is_empty() {
         profile.remove("gpg");
         return Ok(());
@@ -590,8 +959,11 @@ impl ConfigDocument {
             else {
                 continue;
             };
-            let keys: Vec<String> = keys.iter().filter_map(|key| key.as_str().map(str::to_owned)).collect();
-            if keys.iter().any(|key| key.trim() == upstream) {
+            // Strings and `{ key|upstream = …, confirm = … }` tables alike, as the
+            // configuration writes them (`SHA256:…` for keys).
+            let keys: Vec<String> =
+                keys.iter().filter_map(key_entry_of).map(|entry| entry.to_string()).collect();
+            if keys.iter().any(|key| key == upstream) {
                 found.push((name, keys));
             }
         }
@@ -686,12 +1058,9 @@ impl ConfigDocument {
         }
         for (profile, keys) in self.profiles_showing(name) {
             users.push(format!("profile.{profile}.ssh.keys"));
-            // Public key lines as fingerprints: a comment may hold a comma.
-            let rest: Vec<String> = keys
-                .iter()
-                .filter(|key| key.trim() != name)
-                .map(|key| KeyEntry::parse(key).map_or_else(|_| key.clone(), |entry| entry.to_string()))
-                .collect();
+            // Every other entry, keys as fingerprints (a key line's comment may hold a
+            // comma); `ssh.keys=` keeps their own confirm.
+            let rest: Vec<String> = keys.iter().filter(|key| *key != name).cloned().collect();
             let value = if rest.is_empty() { "none".to_owned() } else { rest.join(",") };
             fixes.push(format!(
                 "credential-bridge-ctl profile set {} ssh.keys={}",
@@ -868,6 +1237,24 @@ impl ConfigDocument {
         Ok(())
     }
 
+    /// Sets (`Some`) or removes (`None`) the `confirm` of `[source.<name>]`.
+    pub fn set_source_confirm(
+        &mut self,
+        name: &str,
+        confirm: Option<&ConfirmSetting>,
+    ) -> Result<(), EditError> {
+        let source = self
+            .table_like_mut(&["source", name])
+            .ok_or_else(|| EditError::NotFound { table: format!("source.{name}") })?;
+        match confirm {
+            Some(confirm) => set_value(source, "confirm", confirm.value()),
+            None => {
+                source.remove("confirm");
+            }
+        }
+        Ok(())
+    }
+
     /// Removes `[section.name]` and an implicit `[section]` left empty.
     fn remove_child(&mut self, section: &str, name: &str) -> bool {
         let Some(table) = self.table_like_mut(&[section]) else { return false };
@@ -880,6 +1267,16 @@ impl ConfigDocument {
     }
 
     // ── [profile.*] ────────────────────────────────────────────────────────────────
+
+    /// Removes the `confirm` of the entry `entry` of `ssh.keys` in profile `name` (it
+    /// takes `ssh.confirm` again); the entry is written as a string again.
+    pub fn unset_entry_confirm(&mut self, name: &str, entry: &str) -> Result<(), EditError> {
+        if name == UNREGISTERED_PROFILE && !self.has("profile", name) {
+            return Ok(());
+        }
+        let profile = self.profile_mut(name)?;
+        set_entry_confirm(profile, name, entry, None)
+    }
 
     /// Adds an empty `[profile.<name>]` (a profile without `ssh` shows no keys and has
     /// no rules). `unregistered` is built in and cannot be added.
@@ -928,6 +1325,22 @@ impl ConfigDocument {
         match setting.key {
             ProfileKey::Gpg => return set_gpg(profile, name, "allow", setting.value.clone()),
             ProfileKey::GpgKeys => return set_gpg(profile, name, "keys", setting.value.clone()),
+            ProfileKey::GpgConfirm => return set_gpg(profile, name, "confirm", setting.value.clone()),
+            ProfileKey::GpgConfirmSign => {
+                return set_gpg_confirm(profile, name, "sign", setting.value.clone());
+            }
+            ProfileKey::GpgConfirmDecrypt => {
+                return set_gpg_confirm(profile, name, "decrypt", setting.value.clone());
+            }
+            ProfileKey::SshConfirmEntry => {
+                let entry = setting.entry.as_deref().unwrap_or_default();
+                return set_entry_confirm(profile, name, entry, Some(setting.value.clone()));
+            }
+            ProfileKey::SshKeys => {
+                // Entries that stay keep their table form with their own confirm.
+                let value = keep_entry_tables(profile, setting.value.clone());
+                return set_nested(profile, name, "ssh", "keys", value);
+            }
             _ => {}
         }
         let (outer, inner) = setting.key.parts();
@@ -958,8 +1371,18 @@ impl ConfigDocument {
             return Ok(());
         }
         let profile = self.profile_mut(name)?;
-        if key == ProfileKey::GpgKeys {
-            return unset_gpg_keys(profile, name);
+        match key {
+            ProfileKey::GpgKeys => return unset_gpg_part(profile, name, "keys"),
+            ProfileKey::GpgConfirm => return unset_gpg_part(profile, name, "confirm"),
+            ProfileKey::GpgConfirmSign => return unset_gpg_confirm(profile, name, "sign"),
+            ProfileKey::GpgConfirmDecrypt => return unset_gpg_confirm(profile, name, "decrypt"),
+            ProfileKey::SshConfirmEntry => {
+                return Err(EditError::Value {
+                    key: key.name().to_owned(),
+                    message: "use ConfigDocument::unset_entry_confirm".to_owned(),
+                });
+            }
+            _ => {}
         }
         let (outer, inner) = key.parts();
         match inner {
@@ -1048,6 +1471,9 @@ impl ConfigDocument {
         if let Some(per) = rule.per {
             table.insert("per", toml_edit::value(per.as_str()));
         }
+        if let Some(confirm) = &rule.confirm {
+            table.insert("confirm", Item::Value(confirm.value()));
+        }
         let table_location = format!("profile.{profile}");
         let profile_table = self.profile_mut(profile)?;
         if profile_table.get("git").is_none() {
@@ -1075,6 +1501,28 @@ impl ConfigDocument {
         git.remove(index);
         if git.is_empty() {
             profile_table.remove("git");
+        }
+        Ok(())
+    }
+
+    /// Sets (`Some`) or removes (`None`) the `confirm` of the git rule `url` of `profile`.
+    pub fn set_rule_confirm(
+        &mut self,
+        profile: &str,
+        url: &str,
+        confirm: Option<&ConfirmSetting>,
+    ) -> Result<(), EditError> {
+        let not_found = || EditError::NotFound { table: format!("profile.{profile}.git rule {url}") };
+        let location = format!("profile.{profile}.git");
+        let profile_table = self.profile_mut(profile)?;
+        let Some(item) = profile_table.get_mut("git") else { return Err(not_found()) };
+        let git = item.as_array_of_tables_mut().ok_or_else(|| unsupported(location))?;
+        let rule = git.iter_mut().find(|rule| string_in(*rule, "url") == Some(url)).ok_or_else(not_found)?;
+        match confirm {
+            Some(confirm) => set_value(rule, "confirm", confirm.value()),
+            None => {
+                rule.remove("confirm");
+            }
         }
         Ok(())
     }

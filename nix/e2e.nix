@@ -5,7 +5,8 @@
 #           agents: `main` (ed25519 keys, SSH_ASKPASS for `ssh-add -c`) and `sk`
 #           (an ed25519-sk key through the sk-dummy provider), and keeps one token in
 #           a KeePassXC database read with keepassxc-cli; a gpg-agent with two keys,
-#           of which hop may use one, and a stand-in gh with two accounts. dave is a second person
+#           of which hop may use one, a stand-in gh with two accounts, and approval
+#           dialogs (`confirm`) through the askpass. dave is a second person
 #           with a plain ssh-agent and no bridge. `ssh-nobind` is an ssh client that
 #           sends no session-bind and calls itself OpenSSH 8.8, as OpenSSH before 8.9.
 #   remote  bob@remote, the account alice and dave share; set up by `ctl server add`,
@@ -460,6 +461,54 @@ pkgs.testers.runNixOSTest {
         expect("BEGIN PGP SIGNATURE", on("hop", "echo hello | gpg --batch -u dev@client --clearsign"))
         refute("BEGIN PGP SIGNATURE", on("hop", "echo hello | gpg --batch -u other@client --clearsign"))
         refute("no agent holds", alice_out("credential-bridge-ctl check"))
+
+    with subtest("confirm: a dialog on this machine for one key, a token and a gpg signature"):
+        # The daemon asks through the same askpass as the main agent.
+        alice("systemctl --user set-environment SSH_ASKPASS=${askpass} DISPLAY=:0")
+        alice("credential-bridge-ctl daemon stop && credential-bridge-ctl daemon start")
+        alice("for i in $(seq 50); do test -S ~/.local/state/credential-bridge/agent-forward.sock && break; sleep 0.2; done")
+        asked = lambda: client.succeed("cat /tmp/askpass.log 2>/dev/null || true")
+        client.succeed("rm -f /tmp/askpass.log /tmp/askpass-deny")
+        # One ssh key: sk on hop asks every time.
+        alice("credential-bridge-ctl profile set limited 'ssh.confirm[sk]=always'")
+        expect('{ upstream = "sk", confirm = "always" }', alice("cat ~/.config/credential-bridge/config.toml"))
+        sign_sk = (
+            f"echo {shlex.quote(keys['sk'])} > /tmp/sk.pub && echo hello > /tmp/msg"
+            " && rm -f /tmp/msg.sig && ssh-keygen -q -Y sign -f /tmp/sk.pub -n file /tmp/msg && echo signed"
+        )
+        expect("signed", on("hop", sign_sk))
+        expect("Allow an ssh signature?", asked())
+        client.succeed("touch /tmp/askpass-deny")
+        refute("signed", on("hop", sign_sk))
+        client.succeed("rm /tmp/askpass-deny /tmp/askpass.log")
+        alice("credential-bridge-ctl profile set limited --unset 'ssh.confirm[sk]'")
+        # A token: the forge source asks once per repository for an hour.
+        alice("credential-bridge-ctl source set forge --confirm 1h")
+        expect("password=${token}", on("remote", FILL.format("team/repo.git")))
+        expect("password=${token}", on("remote", FILL.format("team/repo.git")))
+        expect("Token for: https://forge/team/repo, source forge", asked())
+        assert asked().count("Allow a git token?") == 1, asked()
+        client.succeed("touch /tmp/askpass-deny")
+        refute("password=", on("remote", FILL.format("team/other.git")))
+        client.succeed("rm /tmp/askpass-deny /tmp/askpass.log")
+        # gpg: hop's signature with the dev key needs a dialog.
+        alice("credential-bridge-ctl profile set limited gpg.confirm=always")
+        expect("BEGIN PGP SIGNATURE", on("hop", "echo hello | gpg --batch -u dev@client --clearsign"))
+        expect("Allow a gpg signature?", asked())
+        client.succeed("touch /tmp/askpass-deny")
+        refute("BEGIN PGP SIGNATURE", on("hop", "echo hello | gpg --batch -u dev@client --clearsign"))
+        client.succeed("rm /tmp/askpass-deny")
+        # access shows all of it; the ssh keys come from the daemon.
+        out = alice("credential-bridge-ctl access")
+        expect("# ssh keys as the daemon sees them now", out)
+        expect("hop  (profile limited", out)
+        expect("[source forge", out)
+        expect("confirm 1h per repo", out)
+        expect("confirm always", out)
+        grants = json.loads(alice("credential-bridge-ctl access --json hop"))
+        assert any(g["area"] == "gpg" and g["confirm"] == "always" for g in grants), grants
+        expect("└─ hop", alice("credential-bridge-ctl access --by key"))
+        alice("credential-bridge-ctl profile set limited --unset gpg.confirm && credential-bridge-ctl source set forge --no-confirm")
 
     with subtest("no rule, no token; ctl server token never shows the token"):
         out = on("remote", FILL.format("other/repo.git"))

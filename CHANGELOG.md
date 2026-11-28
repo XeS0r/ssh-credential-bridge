@@ -30,6 +30,28 @@ The release workflow publishes the section of the tagged version as the release 
   takes fingerprints, key IDs and e-mail addresses and writes the keygrips of the
   (sub)keys for the allowed operations; `ctl check` warns about keygrips no local secret
   key has.
+- Approval dialogs (`confirm`) for more than whole profiles: per entry of `ssh.keys`
+  (`{ key = "SHA256:…", confirm = "always" }`, `{ upstream = "fido", confirm = "8h" }`),
+  for git tokens on a source and on a rule (a rule's replaces the source's; with
+  `{ for = "8h", remember = "repo" | "owner" | "rule" }` for what one approval covers),
+  and for gpg (`gpg = { …, confirm = "8h" }` or `{ sign = …, decrypt = … }`). A token is
+  asked for before its source is used, also when it is cached; gpg is asked for before
+  `PKSIGN`/`PKDECRYPT`. `hops.confirm = "shared"` lets an approval for the server cover
+  hosts behind it (default `"separate"`). The dialog names what is asked for. ctl:
+  `profile set … 'ssh.confirm[ENTRY]=…'`, `gpg.confirm…=`, `hops.confirm=`,
+  `source add|set … --confirm`, `profile rule add … --confirm [--remember]` and the new
+  `profile rule set`.
+- `ctl access` shows what each server may use: ssh keys (as the running daemon sees
+  them), git rules with their sources, gpg, hops and signing, each with its approval
+  rule; as a tree per server, `--by key`, `--by source`, `--list` or `--json`.
+
+### Changed
+
+- A reload that changes a source now forgets remembered approvals too, as one that
+  changes a profile or a server does.
+- The gpg filter refuses `SIGKEY` and `SETKEY` with anything but exactly one keygrip,
+  for every profile: gpg-agent would take the first word and select a key the bridge
+  cannot name. gpg itself always sends the keygrip alone.
 
 ## [0.2.0] - 2026-11-23
 

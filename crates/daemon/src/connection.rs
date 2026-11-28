@@ -13,8 +13,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use credential_bridge_config::Profile;
 use credential_bridge_config::host_keys::Recognition;
+use credential_bridge_config::{Confirm, Profile};
+use credential_bridge_platform::approval::ApprovalKind;
 use credential_bridge_platform::peer::PeerCredentials;
 use credential_bridge_proto::agent::{MAX_MESSAGE_LEN, Message};
 use credential_bridge_proto::bind::SessionBind;
@@ -22,7 +23,7 @@ use credential_bridge_proto::ext::{self, GitRequest, GpgRequest};
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
-use crate::approvals::{self, ApprovalKey};
+use crate::approvals;
 use crate::audit::AuditEvent;
 use crate::bind::{BindEvent, BindRejected, BindTracker, ServerBind};
 use crate::core::{Core, Resolved};
@@ -507,31 +508,28 @@ impl Connection {
             return self.refuse("key is not available to this connection");
         };
         let upstream_name = self.upstreams.targets().get(index).map(|target| target.name.clone());
-        let dialog = match ctx.role {
-            SocketRole::Forward => {
-                ctx.profile.and_then(|profile| profile.ssh.as_ref()).and_then(|ssh| ssh.confirm.dialog())
-            }
-            SocketRole::Local => None,
+        // The entry naming the key wins over its upstream's, which wins over ssh.confirm.
+        let setting = match ctx.role {
+            SocketRole::Forward => ctx
+                .profile
+                .and_then(|profile| profile.ssh.as_ref())
+                .zip(upstream_name.as_deref())
+                .map_or(Confirm::Never, |(ssh, upstream)| ssh.confirm_for(upstream, key_blob)),
+            SocketRole::Local => Confirm::Never,
         };
-        if let Some(remember) = dialog {
-            // Without a server bind every such connection has the same label: ask each time.
-            // (Such connections get no keys today; the rule stays for safety.)
-            let remember = remember.filter(|_| self.tracker.server_bind().is_some());
-            let allowed = match self.core.approval_dialog() {
-                Ok(dialog) => {
-                    let approval = ApprovalKey {
-                        server: server.clone(),
-                        key: key.clone(),
-                        process: self.process.clone(),
-                        hop: ctx.hop,
-                    };
-                    approvals::confirm(&self.core.approvals, dialog, approval, remember).await
-                }
-                Err(error) => {
-                    tracing::warn!("approval needed but no dialog: {error}");
-                    false
-                }
-            };
+        if setting != Confirm::Never {
+            // Without a server bind every such connection has the same label: ask_for
+            // asks each time. (Such connections get no keys today; the rule stays.)
+            let subject = key.clone();
+            let allowed = approvals::ask_for(
+                &self.core,
+                ctx,
+                self.process.clone(),
+                ApprovalKind::SshSignature,
+                subject,
+                setting,
+            )
+            .await;
             if !allowed {
                 audit(&self.core, upstream_name, "denied");
                 return Message::Failure;
@@ -588,13 +586,13 @@ impl Connection {
             ext::QUERY => ext::query_response(extensions::SUPPORTED),
             ext::GIT_CREDENTIAL => {
                 let Ok(request) = GitRequest::decode(contents) else { return Message::ExtensionFailure };
-                let reply = extensions::git_credential(&self.core, ctx, request).await;
+                let reply = extensions::git_credential(&self.core, ctx, self.process.clone(), request).await;
                 encode_reply(reply.encode())
             }
             ext::GPG_AGENT => {
                 let Ok(request) = GpgRequest::decode(contents) else { return Message::ExtensionFailure };
                 let core = Arc::clone(&self.core);
-                let reply = self.gpg.handle(&core, ctx, request).await;
+                let reply = self.gpg.handle(&core, ctx, self.process.clone(), request).await;
                 // Moved into the reply, not copied; `serve` wipes it after writing.
                 encode_reply(reply.encode().map(|mut encoded| std::mem::take(&mut *encoded)))
             }
@@ -609,10 +607,21 @@ fn same_profile(old: Option<&Profile>, new: Option<&Profile>) -> bool {
     match (old, new) {
         (None, None) => true,
         (Some(old), Some(new)) => {
-            let Profile { name, ssh, gpg, hops, signing: _, git: _ } = old;
-            let Profile { name: new_name, ssh: new_ssh, gpg: new_gpg, hops: new_hops, signing: _, git: _ } =
-                new;
-            name == new_name && ssh == new_ssh && gpg == new_gpg && hops == new_hops
+            let Profile { name, ssh, gpg, gpg_confirm, hops, signing: _, git: _ } = old;
+            let Profile {
+                name: new_name,
+                ssh: new_ssh,
+                gpg: new_gpg,
+                gpg_confirm: new_gpg_confirm,
+                hops: new_hops,
+                signing: _,
+                git: _,
+            } = new;
+            name == new_name
+                && ssh == new_ssh
+                && gpg == new_gpg
+                && gpg_confirm == new_gpg_confirm
+                && hops == new_hops
         }
         _ => false,
     }

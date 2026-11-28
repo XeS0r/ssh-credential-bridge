@@ -205,10 +205,10 @@ async fn handle(
             let fd = fd.ok_or_else(|| invalid("Open without a gpg-agent descriptor"))?;
             open(tunnels, conn, policy, fd).await
         }
-        Request::Input { conn, data } => {
+        Request::Input { conn, data, approved } => {
             let tunnel = table(tunnels).get(&conn).cloned().ok_or_else(|| invalid("unknown gpg tunnel"))?;
             let mut tunnel = tunnel.lock().await;
-            let result = input(&mut tunnel, data.expose()).await;
+            let result = input(&mut tunnel, data.expose(), approved).await;
             if result.is_err() || tunnel.session.state() == SessionState::Closed {
                 table(tunnels).remove(&conn);
             }
@@ -250,10 +250,11 @@ async fn open(
 
 /// Filters one client unit and returns gpg-agent's turn or the local answer, with the
 /// command's verb and the filter's decision.
-async fn input(tunnel: &mut Tunnel, data: &[u8]) -> Result<Response, WorkerError> {
+async fn input(tunnel: &mut Tunnel, data: &[u8], approved: bool) -> Result<Response, WorkerError> {
     let command = credential_bridge_gpg::session::command_verb(data);
     let output = |data: SecretBytes, denied| Response::Output { data, command: command.clone(), denied };
-    match tunnel.session.client_unit(data).map_err(|error| invalid(&error.to_string()))? {
+    match tunnel.session.client_unit_approved(data, approved).map_err(|error| invalid(&error.to_string()))? {
+        UnitAction::NeedsApproval { operation, keygrip } => Ok(Response::Approval { operation, keygrip }),
         UnitAction::Reply(bytes) => Ok(output(bytes.into(), false)),
         UnitAction::Deny(bytes) => Ok(output(bytes.into(), true)),
         UnitAction::Forward(bytes) => {
@@ -387,11 +388,12 @@ mod tests {
         let tunnels: SharedTunnels = Arc::default();
         let (fd, agent) = pair();
         tokio::spawn(fake_agent(agent));
-        let policy = GpgPolicy { sign: true, decrypt: false, keys: None };
+        let policy =
+            GpgPolicy { sign: true, decrypt: false, keys: None, confirm_sign: false, confirm_decrypt: false };
         let opened = handle(&tunnels, Request::Open { conn: 1, policy }, Some(fd)).await.unwrap();
         assert_eq!(opened, Response::Opened(b"OK Pleased to meet you\n".to_vec().into()));
 
-        let input = |data: &[u8]| Request::Input { conn: 1, data: data.to_vec().into() };
+        let input = |data: &[u8]| Request::Input { conn: 1, data: data.to_vec().into(), approved: false };
         assert_eq!(
             handle(&tunnels, input(b"GETINFO version\n"), None).await.unwrap(),
             output(b"D 2.4.7\nOK\n", Some("GETINFO"), false)
@@ -437,8 +439,10 @@ mod tests {
         use std::os::fd::AsFd as _;
 
         let (core, worker) = std::os::unix::net::UnixStream::pair().unwrap();
-        let input =
-            ToWorker::Request { id: 1, body: Request::Input { conn: 9, data: b"NOP\n".to_vec().into() } };
+        let input = ToWorker::Request {
+            id: 1,
+            body: Request::Input { conn: 9, data: b"NOP\n".to_vec().into(), approved: false },
+        };
         let policy = GpgPolicy::default();
         let open = ToWorker::Request { id: 2, body: Request::Open { conn: 1, policy } };
         let (agent_fd, agent) = pair();
@@ -476,7 +480,7 @@ mod tests {
         let (fd, agent) = pair();
         tokio::spawn(fake_agent(agent));
         handle(&tunnels, Request::Open { conn: 2, policy }, Some(fd)).await.unwrap();
-        let bye = Request::Input { conn: 2, data: b"BYE\n".to_vec().into() };
+        let bye = Request::Input { conn: 2, data: b"BYE\n".to_vec().into(), approved: false };
         assert_eq!(
             handle(&tunnels, bye, None).await.unwrap(),
             output(b"OK closing connection\n", Some("BYE"), false)
