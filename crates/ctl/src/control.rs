@@ -11,7 +11,7 @@ use credential_bridge_proto::ipc::{self, IpcError, WorkerError, WorkerErrorKind}
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
     /// The daemon is not running (no socket, or nobody accepts).
-    #[error("the daemon is not running ({0}); start it with: credential-bridge-ctl daemon start")]
+    #[error("the daemon is not running ({0}); start it with: credential-bridge-ctl service start")]
     NotRunning(std::io::Error),
     /// Framing failed; a version mismatch suggests restarting the service.
     #[error("talking to the daemon failed: {0}")]
@@ -148,6 +148,6 @@ mod tests {
         let error =
             ControlClient::connect(&dir.path().join("none.sock"), Duration::from_secs(1)).unwrap_err();
         assert!(matches!(error, ControlError::NotRunning(_)));
-        assert!(error.to_string().contains("daemon start"));
+        assert!(error.to_string().contains("service start"));
     }
 }

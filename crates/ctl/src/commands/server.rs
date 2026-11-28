@@ -783,23 +783,23 @@ pub fn server_show(ctx: &Context, args: &ServerNameArg) -> anyhow::Result<()> {
 }
 
 /// One line of a tree and the lines below it.
-struct Node {
+pub(crate) struct Node {
     text: String,
     children: Vec<Node>,
 }
 
 impl Node {
-    fn new(text: impl Into<String>) -> Node {
+    pub(crate) fn new(text: impl Into<String>) -> Node {
         Node { text: text.into(), children: Vec::new() }
     }
 
-    fn with(text: impl Into<String>, children: Vec<Node>) -> Node {
+    pub(crate) fn with(text: impl Into<String>, children: Vec<Node>) -> Node {
         Node { text: text.into(), children }
     }
 }
 
 /// `nodes` drawn below a line, each prefixed with `indent`.
-fn draw(nodes: &[Node], indent: &str, out: &mut String) {
+pub(crate) fn draw(nodes: &[Node], indent: &str, out: &mut String) {
     for (index, node) in nodes.iter().enumerate() {
         let last = index + 1 == nodes.len();
         out.push_str(&format!("{indent}{} {}\n", if last { "└─" } else { "├─" }, node.text));
@@ -2306,7 +2306,7 @@ ssh = { keys = "all", confirm = "8h" }
         ));
         assert!(
             both.contains(
-                "Match originalhost buildserver,devbox exec \"credential-bridge-ctl daemon alive\""
+                "Match originalhost buildserver,devbox exec \"credential-bridge-ctl service alive\""
             )
         );
         assert!(both.contains("IdentityAgent FALLBACK_AGENT_SOCKET"));

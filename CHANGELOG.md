@@ -53,6 +53,14 @@ The release workflow publishes the section of the tagged version as the release 
   `max_permissions`. `ctl grant` and `ctl revoke` change what one server may use (ssh
   keys, git rules, gpg); with a shared profile `--shared` changes it for every server
   and `--own` gives the server a copy of its own.
+- `ctl service status` shows the service and, while the daemon answers, its
+  configuration, whether the proxy is locked, the agents with their key counts, the
+  workers (restarts, a degraded sandbox), the vaults and the paths as a tree, and ends
+  with the next step; it exits 1 when the daemon does not answer.
+- `ctl service logs [-n N] [-f]` shows the daemon's own log (journald on Linux, the
+  launchd log file on macOS); what servers used stays in `ctl log`.
+- `ctl agent detect` and `ctl source detect` find ssh agents and gh accounts that are
+  not configured yet and add those you accept, as `init` does for a new file.
 
 ### Changed
 
@@ -68,6 +76,22 @@ The release workflow publishes the section of the tagged version as the release 
 - The gpg filter refuses `SIGKEY` and `SETKEY` with anything but exactly one keygrip,
   for every profile: gpg-agent would take the first word and select a key the bridge
   cannot name. gpg itself always sends the keygrip alone.
+- `ctl daemon` is now `ctl service`: `service install|uninstall|start|stop|status|logs`,
+  `service reload` and `service set`. `ctl daemon …` still works, so ssh configs with
+  `Match exec "credential-bridge-ctl daemon alive"` need no change; new snippets use
+  `service alive`.
+- `ctl init` first asks whether to detect what runs on the machine, then shows the finds
+  as a tree per area (ssh agents, gpg, GitHub) and asks about each, shows a summary and
+  asks before writing; the next steps name `service install` while the daemon does not
+  run. It also proposes `[gpg]` when gpg-agent's extra socket exists. Where `ssh-add`
+  goes is proposed as the agent from `SSH_AUTH_SOCK`, the others are listed as
+  alternatives; `agent detect` also offers the configured agents. Changed names and
+  sockets are checked at once and asked again.
+- gh sources found by `init` and `source detect` cover every host gh is logged in to,
+  not only github.com, and are named `host@login` (`github.com@octocat`,
+  `github.example.com@octocat`), so a name says which account it is and stays the same
+  whichever account gh has active. Source names may contain `@` for that. Several
+  sources for the same account stay possible, e.g. one that asks every time.
 
 ### Removed
 

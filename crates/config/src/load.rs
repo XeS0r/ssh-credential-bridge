@@ -123,7 +123,7 @@ impl Config {
 }
 
 /// `[daemon]` of the configuration at `path`, for ctl where the file may not load (`ctl
-/// daemon alive`, which runs on every ssh call, and every command that only talks to the
+/// service alive`, which runs on every ssh call, and every command that only talks to the
 /// daemon): read with a minimal parse that ignores the rest of the file, so a mistake
 /// elsewhere (which [`Config::load`] would reject) does not send ctl to the wrong socket
 /// or audit log. Paths are handled as [`Config::load`] does (`~/` expanded); the default

@@ -13,7 +13,9 @@ use credential_bridge_config::paths::Paths;
 use credential_bridge_config::{Config, ConfigError, DaemonConfig};
 use credential_bridge_proto::ipc::control::DaemonPaths;
 
-use crate::cli::{Cli, Command, CompletionsArgs, DaemonCommand, GenerateManArgs, GpgCommand, ServerCommand};
+use crate::cli::{
+    Cli, Command, CompletionsArgs, GenerateManArgs, GpgCommand, ServerCommand, ServiceCommand, UnitCommand,
+};
 use crate::control::{ControlClient, ControlError};
 use crate::report::Report;
 
@@ -23,6 +25,7 @@ mod change;
 mod check;
 mod config;
 mod daemon;
+mod detect;
 mod gh_accounts;
 mod github_app;
 mod gpg;
@@ -52,7 +55,7 @@ pub use server::{
     server_add, server_add_with, server_list, server_remove, server_remove_with, server_set, server_show,
     server_uninstall, server_uninstall_with, ssh_config,
 };
-pub use service::{service, service_spec};
+pub use service::{service, service_spec, service_status};
 pub use settings::{daemon_set, gpg_remove, gpg_set};
 pub use source::source;
 pub use vault::vault;
@@ -76,11 +79,11 @@ pub(crate) const SLOW_CONTROL_TIMEOUT: Duration = Duration::from_secs(180);
 /// This program's version, compared with the daemon's and the remote binary's.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Runs `cli`. `daemon alive` returns 0/1 without output; `check` returns 1 if anything
+/// Runs `cli`. `service alive` returns 0/1 without output; `check` returns 1 if anything
 /// failed; every other command returns 1 on error after printing it.
 pub fn run(cli: Cli) -> ExitCode {
     let result = match cli.command {
-        Command::Daemon(DaemonCommand::Alive) => return alive(cli.config),
+        Command::Service(ServiceCommand::Alive) => return alive(cli.config),
         Command::Completions(args) => completions(&args),
         Command::GenerateMan(args) => generate_man(&args),
         command => Paths::discover().map_err(anyhow::Error::from).and_then(|paths| {
@@ -112,9 +115,10 @@ fn dispatch(ctx: &Context, command: Command) -> anyhow::Result<ExitCode> {
         Command::Server(ServerCommand::Token(args)) => done(server_token(ctx, &args)),
         Command::Init(args) => done(init(ctx, &args, &mut Report::printing())),
         Command::Config(command) => config(ctx, &command, &mut Report::printing()),
-        Command::Daemon(DaemonCommand::Set(args)) => done(daemon_set(ctx, &args, &mut Report::printing())),
-        Command::Daemon(DaemonCommand::Reload) => Ok(daemon_reload(ctx, &mut Report::printing())),
-        Command::Daemon(DaemonCommand::Service(command)) => done(service(ctx, &command)),
+        Command::Service(ServiceCommand::Set(args)) => done(daemon_set(ctx, &args, &mut Report::printing())),
+        Command::Service(ServiceCommand::Reload) => Ok(daemon_reload(ctx, &mut Report::printing())),
+        Command::Service(ServiceCommand::Unit(UnitCommand::Status)) => service_status(ctx),
+        Command::Service(ServiceCommand::Unit(command)) => done(service(ctx, &command)),
         Command::Agent(command) => done(agent(ctx, &command, &mut Report::printing())),
         Command::Source(command) => done(source(ctx, &command, &mut Report::printing())),
         Command::Profile(command) => done(profile(ctx, &command, &mut Report::printing())),
@@ -127,7 +131,7 @@ fn dispatch(ctx: &Context, command: Command) -> anyhow::Result<ExitCode> {
         Command::Access(args) => done(access::access(ctx, &args, &mut Report::printing())),
         Command::Grant(args) => done(grant::grant(ctx, &args, &mut Report::printing())),
         Command::Revoke(args) => done(grant::revoke(ctx, &args, &mut Report::printing())),
-        Command::Daemon(DaemonCommand::Alive) | Command::Completions(_) | Command::GenerateMan(_) => {
+        Command::Service(ServiceCommand::Alive) | Command::Completions(_) | Command::GenerateMan(_) => {
             unreachable!("handled before paths are discovered")
         }
     }

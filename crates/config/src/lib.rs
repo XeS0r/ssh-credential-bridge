@@ -37,6 +37,7 @@ pub use model::{
 };
 pub use pattern::{GitTarget, PatternError, UrlPattern};
 pub use secret_ref::{SecretRef, SecretRefError, VaultKind};
+pub use validate::{valid_gpgconf_socket, valid_name, valid_source_name};
 
 /// The schema version this crate reads (`version = 2`).
 pub const CONFIG_VERSION: u32 = 2;

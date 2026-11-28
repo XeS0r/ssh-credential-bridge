@@ -78,7 +78,7 @@ pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
 }
 
 /// Whether something accepts connections at `path` within `timeout`. Used by
-/// `credential-bridge-ctl daemon alive`, which runs on every ssh call, so it must not block
+/// `credential-bridge-ctl service alive`, which runs on every ssh call, so it must not block
 /// longer than `timeout` (a stale socket file fails fast with `ECONNREFUSED`).
 pub fn is_listening(path: &Path, timeout: Duration) -> bool {
     probe(path, timeout).unwrap_or(false)

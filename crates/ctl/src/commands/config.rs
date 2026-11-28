@@ -71,7 +71,7 @@ fn quoted(text: &str) -> String {
 }
 
 /// A TOML table name part: bare if possible.
-fn key(name: &str) -> String {
+pub(crate) fn key(name: &str) -> String {
     if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         name.to_owned()
     } else {

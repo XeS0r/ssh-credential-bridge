@@ -43,8 +43,20 @@ struct Checker<'a> {
 }
 
 /// `[A-Za-z0-9._-]+`.
-pub(crate) fn valid_name(name: &str) -> bool {
+pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// A `gpgconf --list-dirs` socket name, as `gpgconf:<name>` takes it
+/// (`agent-ssh-socket`).
+pub fn valid_gpgconf_socket(name: &str) -> bool {
+    name.ends_with("-socket") && name.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+}
+
+/// A source name: like [`valid_name`], and `@` too, for `host@login` (`github.com@octocat`,
+/// as `init` names gh sources).
+pub fn valid_source_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
 }
 
 impl Checker<'_> {
@@ -71,9 +83,7 @@ impl Checker<'_> {
         match spec {
             SocketSpec::Path(path) => self.socket_path(location, path),
             SocketSpec::Gpgconf(name) => {
-                let valid =
-                    name.ends_with("-socket") && name.chars().all(|c| c.is_ascii_lowercase() || c == '-');
-                if !valid {
+                if !valid_gpgconf_socket(name) {
                     self.problem(
                         location,
                         format!("gpgconf:{name} is not a gpgconf socket name, e.g. gpgconf:agent-ssh-socket"),
@@ -189,7 +199,12 @@ impl Checker<'_> {
 
     fn source(&mut self, key: &str, source: &Source) {
         let loc = format!("source.{key}");
-        self.name(&loc, "source", key);
+        if !valid_source_name(key) {
+            self.problem(
+                &loc,
+                format!("invalid source name {key:?}: use letters, digits, '.', '_', '-' and '@'"),
+            );
+        }
         if source.name != *key {
             self.problem(&loc, format!("name {:?} differs from the table name", source.name));
         }
@@ -510,9 +525,11 @@ mod tests {
         for name in ["build", "my-org", "a.b_c-1", "X"] {
             assert!(valid_name(name), "{name}");
         }
-        for name in ["", "a b", "a/b", "ä", "a:b"] {
+        for name in ["", "a b", "a/b", "ä", "a:b", "me@host"] {
             assert!(!valid_name(name), "{name}");
         }
+        assert!(valid_source_name("github.com@XeS0r"));
+        assert!(!valid_source_name("a b") && !valid_source_name(""));
     }
 
     #[test]

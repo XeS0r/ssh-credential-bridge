@@ -25,6 +25,9 @@ pub fn agent(ctx: &Context, command: &AgentCommand, report: &mut Report) -> anyh
         AgentCommand::List => agent_list(ctx, report),
         AgentCommand::Set(args) => agent_set(ctx, args, report),
         AgentCommand::Remove(args) => agent_remove(ctx, args, report),
+        AgentCommand::Detect(args) => {
+            super::detect::detect_command(ctx, super::detect::Areas::AGENTS, args, report)
+        }
     }
 }
 
@@ -107,7 +110,7 @@ fn agent_list(ctx: &Context, report: &mut Report) -> anyhow::Result<()> {
             Ok(_) => {}
             Err(ControlError::NotRunning(_)) => report.push(
                 Line::warn("daemon", "not running; asked the agent sockets directly")
-                    .with_hint("credential-bridge-ctl daemon start"),
+                    .with_hint("credential-bridge-ctl service start"),
             ),
             Err(error) => report
                 .push(Line::warn("daemon", format!("no status ({error}); asked the agent sockets directly"))),

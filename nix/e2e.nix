@@ -43,7 +43,10 @@ let
   # forge token; the active account would hand out a wrong one.
   fakeGh = pkgs.writeShellScriptBin "gh" ''
     case "$*" in
-      "auth status --no-refresh --json hosts --hostname=forge")
+      # The listing of every host answers only without --no-refresh, as gh before 2.103
+      # does (it fails on the unknown flag): ctl asks again without it.
+      "auth status --no-refresh --json hosts") echo "unknown flag: --no-refresh" >&2; exit 1 ;;
+      "auth status --no-refresh --json hosts --hostname=forge"|"auth status --json hosts")
         echo '{"hosts":{"forge":[{"state":"success","active":true,"host":"forge","login":"private"},{"state":"success","active":false,"host":"forge","login":"work"}]}}' ;;
       "auth token --hostname=forge --user=work") echo ${token} ;;
       "auth token --hostname=forge --user=private") echo wrong-private-token ;;
@@ -228,14 +231,23 @@ pkgs.testers.runNixOSTest {
     with subtest("ctl writes the configuration: init, agents, sources, profiles, rules"):
         # init finds the agent in SSH_AUTH_SOCK; --dry-run only shows the file.
         out = alice("SSH_AUTH_SOCK=~/agents/main.sock credential-bridge-ctl init --yes --dry-run")
-        expect("agent ssh-agent", out)
+        expect("├─ ✓ ssh-agent     ~/agents/main.sock", out)
         expect("+++ /home/alice/.config/credential-bridge/config.toml (new)", out)
         alice("test ! -e ~/.config/credential-bridge/config.toml")
-        alice("env -u SSH_AUTH_SOCK credential-bridge-ctl init --yes")
-        expect("version = 2", alice("cat ~/.config/credential-bridge/config.toml"))
+        # init also finds both gh accounts on forge, one source each.
+        out = alice("env -u SSH_AUTH_SOCK credential-bridge-ctl init --yes")
+        expect("├─ ✓ private       forge", out)
+        expect("start the daemon    credential-bridge-ctl service install", out)
+        config = alice("cat ~/.config/credential-bridge/config.toml")
+        expect("version = 2", config)
+        expect('[source."forge@private"]\ntype = "github"\nauth = "gh"\nhost = "forge"\nuser = "private"', config)
+        expect('[source."forge@work"]', config)
         expect("exists", alice_out("credential-bridge-ctl init --yes"))
+        expect("nothing new to add", alice("credential-bridge-ctl source detect --yes"))
         alice("credential-bridge-ctl agent add main '~/agents/main.sock' --add-to")
         alice("credential-bridge-ctl agent add sk '~/agents/sk.sock'")
+        # A configured agent is not found again.
+        expect("nothing new to add", alice("SSH_AUTH_SOCK=~/agents/main.sock credential-bridge-ctl agent detect --yes"))
         alice("credential-bridge-ctl source add forgejo forge --host forge --token 'cmd:cat ~/forge-token'")
         expect("takes a reference", alice_out("credential-bridge-ctl source add gitlab leak --host forge --token ${token}"))
         helper = '!f() { test "$1" = get || exit 0; cat > /dev/null; echo username=token; echo password=${token}; }; f'
@@ -254,12 +266,15 @@ pkgs.testers.runNixOSTest {
         expect("✓ config", alice("credential-bridge-ctl config check"))
         expect("ssh.confirm = \"never\"", alice("credential-bridge-ctl config show"))
 
-    with subtest("daemon install starts the daemon"):
+    with subtest("service install starts the daemon"):
         alice("printf '%s\\n' ${token} > ~/forge-token")
-        expect("installed", alice("credential-bridge-ctl daemon install"))
+        expect("installed", alice("credential-bridge-ctl service install"))
         alice("for i in $(seq 50); do test -S ~/.local/state/credential-bridge/agent-forward.sock && break; sleep 0.2; done")
-        expect("running", alice("credential-bridge-ctl daemon status"))
-        alice("credential-bridge-ctl daemon alive")
+        status = alice("credential-bridge-ctl service status")
+        expect("credential-bridge  ● running  (systemd, pid ", status)
+        expect("├─ agents\n│  ├─ ✓ main", status)
+        expect("→ credential-bridge-ctl service logs -f", status)
+        alice("credential-bridge-ctl service alive")
         agents = alice("credential-bridge-ctl agent list")
         expect("main (add_to)", agents)
         expect("sk ", agents)
@@ -471,7 +486,7 @@ pkgs.testers.runNixOSTest {
     with subtest("confirm: a dialog on this machine for one key, a token and a gpg signature"):
         # The daemon asks through the same askpass as the main agent.
         alice("systemctl --user set-environment SSH_ASKPASS=${askpass} DISPLAY=:0")
-        alice("credential-bridge-ctl daemon stop && credential-bridge-ctl daemon start")
+        alice("credential-bridge-ctl service stop && credential-bridge-ctl service start")
         alice("for i in $(seq 50); do test -S ~/.local/state/credential-bridge/agent-forward.sock && break; sleep 0.2; done")
         asked = lambda: client.succeed("cat /tmp/askpass.log 2>/dev/null || true")
         client.succeed("rm -f /tmp/askpass.log /tmp/askpass-deny")
@@ -551,15 +566,15 @@ pkgs.testers.runNixOSTest {
         expect("(redacted)", out)
         refute("${token}", out)
 
-    with subtest("daemon reload refuses an invalid file and keeps the old configuration"):
+    with subtest("service reload refuses an invalid file and keeps the old configuration"):
         alice("cp ~/.config/credential-bridge/config.toml ~/config.good && echo 'garbage [' >> ~/.config/credential-bridge/config.toml")
-        out = alice_out("credential-bridge-ctl daemon reload; echo exit=$?")
+        out = alice_out("credential-bridge-ctl service reload; echo exit=$?")
         expect("did not reload, it keeps the configuration it had", out)
         expect("→ credential-bridge-ctl config check", out)
         expect("exit=1", out)
         expect("password=${token}", on("remote", FILL.format("team/repo.git")))
         alice("mv ~/config.good ~/.config/credential-bridge/config.toml")
-        expect("reloaded the configuration", alice("credential-bridge-ctl daemon reload"))
+        expect("reloaded the configuration", alice("credential-bridge-ctl service reload"))
 
     with subtest("KeePassXC through keepassxc-cli: setup, restart, unlock, a token for git, lock"):
         # A database with the forge token in the entry forge-token (password on stdin;
@@ -570,12 +585,12 @@ pkgs.testers.runNixOSTest {
         expect("[vault.keepassxc] database = ", out)
         expect("after the restart, unlock the database", out)
         # The running daemon still uses no database: reload says so, a restart changes it.
-        out = alice("credential-bridge-ctl daemon reload 2>&1")
+        out = alice("credential-bridge-ctl service reload 2>&1")
         expect("uses [vault.keepassxc] database none (configured: /home/alice/vault.kdbx)", out)
-        alice("credential-bridge-ctl daemon stop && credential-bridge-ctl daemon start")
-        alice("for i in $(seq 100); do credential-bridge-ctl daemon alive && break; sleep 0.2; done")
-        alice("credential-bridge-ctl daemon alive")
-        refute("uses [vault.keepassxc]", alice("credential-bridge-ctl daemon reload 2>&1"))
+        alice("credential-bridge-ctl service stop && credential-bridge-ctl service start")
+        alice("for i in $(seq 100); do credential-bridge-ctl service alive && break; sleep 0.2; done")
+        alice("credential-bridge-ctl service alive")
+        refute("uses [vault.keepassxc]", alice("credential-bridge-ctl service reload 2>&1"))
         expect("keepassxc unlocked", alice("printf 'dbpw\\n' | credential-bridge-ctl vault unlock keepassxc --password-stdin"))
         out = alice("credential-bridge-ctl source add forgejo kp --host forge --token keepassxc://forge-token/password 2>&1")
         expect("keepassxc://forge-token/password: resolved", out)
@@ -592,7 +607,7 @@ pkgs.testers.runNixOSTest {
         )
         expect("pushed", out)
         # A reload keeps the unlock session.
-        expect("reloaded the configuration", alice("credential-bridge-ctl daemon reload"))
+        expect("reloaded the configuration", alice("credential-bridge-ctl service reload"))
         expect("password=${token}", on("remote", FILL.format("kp/repo.git")))
         # Locked: the lock also drops the token the git worker cached from the vault, so
         # git gets none, and the reason says how to unlock.
@@ -732,8 +747,9 @@ pkgs.testers.runNixOSTest {
         refute("[server.hop]", alice("cat ~/.config/credential-bridge/config.toml"))
         expect("gone", on("hop", "test -e .local/bin/credential-bridge-remote || echo gone"))
 
-    with subtest("daemon uninstall"):
-        alice("credential-bridge-ctl daemon uninstall")
-        alice("credential-bridge-ctl daemon alive", ok=False)
+    with subtest("service uninstall"):
+        alice("credential-bridge-ctl service uninstall")
+        alice("credential-bridge-ctl service alive", ok=False)
+        expect("○ not installed", alice("credential-bridge-ctl service status", ok=False))
   '';
 }

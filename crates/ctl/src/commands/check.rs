@@ -144,7 +144,7 @@ fn check_daemon(ctx: &Context, config: Option<&Config>, report: &mut Report) -> 
     let status = match status {
         Ok(status) => status,
         Err(ControlError::NotRunning(_)) => {
-            report.push(Line::fail("daemon", "not running").with_hint("credential-bridge-ctl daemon start"));
+            report.push(Line::fail("daemon", "not running").with_hint("credential-bridge-ctl service start"));
             return None;
         }
         Err(error) => {

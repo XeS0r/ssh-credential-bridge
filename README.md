@@ -92,8 +92,8 @@ Then set up the bridge and send your gh login to the VM:
 # Build the daemon, ctl and the server binaries and link them into ~/.local (no root)
 nix run .#install
 
-# Write ~/.config/credential-bridge/config.toml: finds your ssh agents and a gh login,
-# asks about each (--yes takes the proposal as it is)
+# Write ~/.config/credential-bridge/config.toml: finds your ssh agents, gpg-agent and
+# gh accounts, asks about each (--yes takes everything found)
 credential-bridge-ctl init
 
 # A profile says what a server may use: "dev" for your development servers,
@@ -101,11 +101,12 @@ credential-bridge-ctl init
 credential-bridge-ctl profile add dev
 credential-bridge-ctl profile key add dev --all
 
-# ... and get GitHub tokens from your gh login, only for your own repositories
-credential-bridge-ctl profile rule add dev 'https://github.com/<you>/*' --source github
+# ... and get GitHub tokens from your gh account, only for your own repositories
+# (init names the source after host and login)
+credential-bridge-ctl profile rule add dev 'https://github.com/<you>/*' --source 'github.com@<you>'
 
 # Run the daemon as a user service (systemd); it opens the proxy sockets
-credential-bridge-ctl daemon install
+credential-bridge-ctl service install
 
 # Register the VM by its known_hosts entry, install credential-bridge-remote there,
 # set up its git, give the server the profile, and probe the result
@@ -199,22 +200,58 @@ Builds everything reproducibly and links it into `~/.local`. From a checkout:
 </td></tr>
 </table>
 
-**2. Write the configuration with `ctl init`.** It looks for your agents
-(`SSH_AUTH_SOCK`, the 1Password agent, gpg-agent's ssh socket) and a logged-in `gh`,
-shows what it found and asks about each item (accept, change, skip); `--yes` takes the
-proposal as it is:
+**2. Write the configuration with `ctl init`.** It asks whether to look at what runs on
+your machine, then shows each find in a tree and asks about it (accept, change, skip):
+ssh agents (`SSH_AUTH_SOCK`, the 1Password agent, gpg-agent's ssh socket), gpg-agent's
+extra socket for `[gpg]`, and one gh source per gh account on every host, named
+`host@login`. No token or key is read. `--yes` takes everything found.
 
 ```console
 $ credential-bridge-ctl init
-Proposal for ~/.config/credential-bridge/config.toml:
-✓ agent ssh-agent      ~/.ssh/agent.sock (SSH_AUTH_SOCK)
-✓ agent 1password      ~/.1password/agent.sock (1Password)
-✓ add_to               ssh-agent (ssh-add through the proxy goes here)
-✓ source github        gh is logged in to github.com
-agent ssh-agent at ~/.ssh/agent.sock: (a)ccept, (c)hange, (s)kip? [a]
-…
+
+  Set up credential-bridge
+  ════════════════════════
+  …
+  Detect? [Y/n] y
+
+  ssh agents
+  ├─ ✓ ssh-agent     ~/.ssh/agent.sock    (SSH_AUTH_SOCK)
+  │    [a]ccept, [c]hange, [s]kip: a
+  ├─ ✓ 1password     ~/.1password/agent.sock
+  │    [a]ccept, [c]hange, [s]kip: a
+  └─ ssh-add to      ssh-agent    (where new keys from ssh-add go)
+       other agents: 1password
+       [a]ccept, [c]hange, [s]kip: a
+
+  gpg
+  └─ ✓ gpg-agent     /run/user/1000/gnupg/S.gpg-agent.extra
+       [a]ccept, [c]hange, [s]kip: a
+
+  GitHub (gh)
+  └─ ✓ octocat       github.com
+       source        github.com@octocat
+       [a]ccept, [c]hange, [s]kip: a
+
+  ────────────────────────
+  To write: ~/.config/credential-bridge/config.toml
+
+    agents    ssh-agent, 1password  (ssh-add → ssh-agent)
+    gpg       gpg-agent
+    sources   github.com@octocat
+
+  Write? [Y/n] y
 ✓ config               written in ~/.config/credential-bridge/config.toml
+
+  Next steps
+  ├─ start the daemon    credential-bridge-ctl service install
+  ├─ add a profile       credential-bridge-ctl profile add dev
+  ├─ give it keys        credential-bridge-ctl profile key add dev --all
+  └─ register a server   credential-bridge-ctl server add HOST --profile dev
 ```
+
+Agents and gh accounts you add later are found the same way with
+`credential-bridge-ctl agent detect` and `source detect`, which leave out what is
+configured already.
 
 Then say what a server may use, in a **profile** with git rules:
 
@@ -222,7 +259,7 @@ Then say what a server may use, in a **profile** with git rules:
 credential-bridge-ctl profile add dev
 credential-bridge-ctl profile key add dev --all
 credential-bridge-ctl profile signing dev ssh
-credential-bridge-ctl profile rule add dev 'https://github.com/my-org/*' --source github
+credential-bridge-ctl profile rule add dev 'https://github.com/my-org/*' --source github.com@octocat
 ```
 
 Every command that changes the file validates the result the way the daemon loads it,
@@ -235,7 +272,7 @@ Servers you have not added get nothing; there is no need to write anything for t
 Then start the daemon (systemd user service on Linux, launchd on macOS, untested):
 
 ```sh
-credential-bridge-ctl daemon install
+credential-bridge-ctl service install
 ```
 
 **3. Add a server.** Connect to it once with `ssh buildserver` and confirm its host key,
@@ -289,7 +326,7 @@ Host buildserver
 ```
 
 `credential-bridge-ctl server ssh-config --fallback ~/.1password/agent.sock` prints a
-variant with `Match exec "credential-bridge-ctl daemon alive"` that falls back to
+variant with `Match exec "credential-bridge-ctl service alive"` that falls back to
 another agent when the daemon is not running.
 
 **5. Check, and go:** `check` looks at your machine; with a server name it also probes
@@ -405,7 +442,8 @@ the reasons behind it.
 | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | see all servers and their profiles  | `credential-bridge-ctl server list`, `server show NAME` (host keys, ssh config, git config)                                 |
 | see the whole configuration         | `credential-bridge-ctl config show` (built-in values marked)                                                                |
-| apply a config edited by hand       | `credential-bridge-ctl daemon reload` (`[daemon]`, `[vault]`: `daemon stop`, `daemon start`)                                |
+| apply a config edited by hand       | `credential-bridge-ctl service reload` (`[daemon]`, `[vault]`: `service stop`, `service start`)                             |
+| see what the daemon logged          | `credential-bridge-ctl service logs -f`                                                                                     |
 | let a server sign only after asking | `credential-bridge-ctl profile key confirm dev 8h`                                                                          |
 | ask before one key signs            | `credential-bridge-ctl profile key confirm dev always --key ~/.ssh/id_prod.pub`                                             |
 | ask before a token goes out         | `credential-bridge-ctl source set work --confirm 1h`, or per rule: `profile rule set dev URL --confirm always`              |
@@ -476,6 +514,12 @@ type    = "github"
 auth    = "gh"
 user    = "my-work-login"                   # this one, whichever account gh has active
 confirm = "1h"                              # a dialog before its tokens go out
+
+[source.github-work-asked]                  # the same account once more, on purpose:
+type    = "github"                          # rules for sensitive repositories use this
+auth    = "gh"                              # one and ask every time
+user    = "my-work-login"
+confirm = "always"
 
 [source.my-org]                             # written by `ctl source add github --auth app --create`
 type            = "github"
@@ -548,7 +592,7 @@ The commands for each part (`ctl` is `credential-bridge-ctl`):
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | a new file                      | `ctl init`                                                                                                                                                                                                                                                 |
 | the whole file                  | `ctl config show` (with built-in values), `config path`, `config check`, `config edit`                                                                                                                                                                     |
-| `[daemon]`                      | `ctl daemon set --audit-log PATH` (sockets and log change when the daemon restarts)                                                                                                                                                                        |
+| `[daemon]`                      | `ctl service set --audit-log PATH` (sockets and log change when the daemon restarts)                                                                                                                                                                       |
 | `[agent]`, `[[agent.upstream]]` | `ctl agent add NAME SOCKET [--add-to]`, `agent list`, `agent set --add-to NAME`, `remove`                                                                                                                                                                  |
 | `[source.*]`                    | `ctl source add github\|gitlab\|forgejo\|gitea\|helper NAME … [--confirm …]`, `list`, `show`, `set NAME [--user …] [--confirm …] [--cache\|--no-cache] [--host …] [--token REF] [--private-key REF] [--max-permission …]`, `remove`                        |
 | one server's rights             | `ctl grant SERVER ssh\|git\|gpg …`, `ctl revoke SERVER …` (writes the server's profile; `--own` copies it first, `--shared` changes it for every server using it)                                                                                          |
@@ -672,11 +716,11 @@ over 0.1 until it is removed, and `ctl check` warns about a 0.1 service left beh
 
 ### Programs
 
-| Program                    | Where          | What it is                                                                                                                  |
-| -------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `credential-bridged`       | your machine   | the daemon: agent proxy, policy, audit log; starts its workers on demand                                                    |
-| `credential-bridge-ctl`    | your machine   | `init`, `check`, `log`, `access`, `config`, `completions`, `agent`, `source`, `profile`, `server`, `vault`, `gpg`, `daemon` |
-| `credential-bridge-remote` | on each server | `git` (credential helper), `gpg` (gpg shim), `setup`, `uninstall`, `query`                                                  |
+| Program                    | Where          | What it is                                                                                                                   |
+| -------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `credential-bridged`       | your machine   | the daemon: agent proxy, policy, audit log; starts its workers on demand                                                     |
+| `credential-bridge-ctl`    | your machine   | `init`, `check`, `log`, `access`, `config`, `completions`, `agent`, `source`, `profile`, `server`, `vault`, `gpg`, `service` |
+| `credential-bridge-remote` | on each server | `git` (credential helper), `gpg` (gpg shim), `setup`, `uninstall`, `query`                                                   |
 
 Every command has `--help`; man pages and bash, zsh and fish completions come with the
 install. The audit log is `~/.local/state/credential-bridge/audit.log` on Linux and

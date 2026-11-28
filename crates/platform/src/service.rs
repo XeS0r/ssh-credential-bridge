@@ -1,5 +1,5 @@
 //! Service managers: systemd user units (Linux) and launchd agents (macOS).
-//! Used by `credential-bridge-ctl daemon install|uninstall|start|stop|status`.
+//! Used by `credential-bridge-ctl service install|uninstall|start|stop|status`.
 
 use std::fmt::Debug;
 use std::fmt::Write as _;
@@ -80,6 +80,9 @@ pub trait ServiceManager: Debug {
     fn stop(&self, spec: &ServiceSpec) -> Result<(), ServiceError>;
     /// Reports the state.
     fn status(&self, spec: &ServiceSpec) -> Result<ServiceState, ServiceError>;
+    /// The command line that shows the service's log: the last `lines` lines, and with
+    /// `follow` new ones as they come (pure). `None` if the service has no log to show.
+    fn logs_command(&self, spec: &ServiceSpec, lines: u32, follow: bool) -> Option<Vec<String>>;
 }
 
 /// systemd user units under `unit_dir` (`$XDG_CONFIG_HOME/systemd/user`), driven with
@@ -144,6 +147,17 @@ impl ServiceManager for SystemdUser {
 
     fn status(&self, spec: &ServiceSpec) -> Result<ServiceState, ServiceError> {
         self.status_with(spec, &mut run)
+    }
+
+    fn logs_command(&self, spec: &ServiceSpec, lines: u32, follow: bool) -> Option<Vec<String>> {
+        // --user-unit, not --user --unit: without persistent storage journald keeps user
+        // units' lines in the system journal, which --user does not read.
+        let mut argv: Vec<String> = vec!["journalctl".into(), format!("--user-unit={}", systemd_unit(spec))];
+        argv.push(format!("--lines={lines}"));
+        if follow {
+            argv.push("--follow".into());
+        }
+        Some(argv)
     }
 }
 
@@ -336,6 +350,16 @@ impl ServiceManager for Launchd {
     fn status(&self, spec: &ServiceSpec) -> Result<ServiceState, ServiceError> {
         self.status_with(spec, &mut run)
     }
+
+    fn logs_command(&self, spec: &ServiceSpec, lines: u32, follow: bool) -> Option<Vec<String>> {
+        let log = spec.log_file.as_ref()?;
+        let mut argv: Vec<String> = vec!["tail".into(), "-n".into(), lines.to_string()];
+        if follow {
+            argv.push("-F".into());
+        }
+        argv.push(log.to_string_lossy().into_owned());
+        Some(argv)
+    }
 }
 
 impl Launchd {
@@ -518,6 +542,24 @@ mod tests {
             env: vec![("SSH_ASKPASS".to_owned(), "/usr/bin/ssh-askpass".to_owned())],
             log_file: Some(PathBuf::from("/Users/u/Library/Logs/credential-bridge/daemon.log")),
         }
+    }
+
+    /// `service logs`: journalctl for the unit, tail for the launchd log file.
+    #[test]
+    fn logs_commands() {
+        let systemd = SystemdUser { unit_dir: PathBuf::from("/u") };
+        assert_eq!(
+            systemd.logs_command(&spec(), 50, false).unwrap().join(" "),
+            "journalctl --user-unit=credential-bridge.service --lines=50"
+        );
+        assert!(systemd.logs_command(&spec(), 5, true).unwrap().join(" ").ends_with("--lines=5 --follow"));
+        let launchd = Launchd { agents_dir: PathBuf::from("/a") };
+        assert_eq!(
+            launchd.logs_command(&spec(), 20, true).unwrap(),
+            ["tail", "-n", "20", "-F", "/Users/u/Library/Logs/credential-bridge/daemon.log"]
+        );
+        let no_log = ServiceSpec { log_file: None, ..spec() };
+        assert_eq!(launchd.logs_command(&no_log, 20, false), None);
     }
 
     /// A fake `systemctl`/`launchctl` that records command lines and answers from a

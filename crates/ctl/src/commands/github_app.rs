@@ -52,7 +52,9 @@ pub fn github_app_create(ctx: &Context, args: &GithubSourceArgs, report: &mut Re
         check_name("--org", org)?;
     }
     let name = args.name.as_str();
-    check_name("the source name", name)?;
+    if !credential_bridge_config::valid_source_name(name) {
+        bail!("the source name {name:?} may only contain letters, digits, '.', '_', '-' and '@'");
+    }
     let config = load_config(ctx)?;
     if config.sources.contains_key(name) {
         bail!("[source.{name}] already exists; choose another name");
@@ -216,7 +218,7 @@ pub(crate) fn parse_permission_list(flag: &str, values: &[String]) -> anyhow::Re
     Ok(permissions)
 }
 
-/// Names of tables and organisations: `[A-Za-z0-9._-]+`.
+/// Names of organisations: `[A-Za-z0-9._-]+`.
 fn check_name(what: &str, name: &str) -> anyhow::Result<()> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         bail!("{what} {name:?} may only contain letters, digits, '.', '_' and '-'");
@@ -240,8 +242,9 @@ fn source_snippet(new: &NewApp<'_>) -> String {
     let host = if *host == "github.com" { String::new() } else { format!("host            = \"{host}\"\n") };
     let cache = if *cache { "" } else { "cache           = false\n" };
     format!(
-        "[source.{name}]\ntype            = \"github\"\nauth            = \"app\"\n{host}app_id          = {app_id}\n\
+        "[source.{}]\ntype            = \"github\"\nauth            = \"app\"\n{host}app_id          = {app_id}\n\
          private_key     = \"{key}\"\nmax_permissions = {{ {} }}\n{cache}",
+        super::config::key(name),
         permissions.join(", ")
     )
 }
@@ -556,8 +559,13 @@ mod tests {
         let snippet = source_snippet(&new);
         assert!(snippet.contains("host            = \"ghe.example.com\"\napp_id          = 42\n"));
         assert!(snippet.ends_with("max_permissions = { contents = \"write\" }\n"), "{snippet}");
+        assert!(snippet.starts_with("[source.my-org]\n"), "{snippet}");
         new.cache = false;
         assert!(source_snippet(&new).ends_with("}\ncache           = false\n"));
+        // A name with @ or . is quoted, so the snippet stays one table.
+        new.name = "github.com@me";
+        let snippet = source_snippet(&new);
+        assert!(snippet.starts_with("[source.\"github.com@me\"]\n"), "{snippet}");
         let steps = next_steps("my-org", "my-org", "https://github.com/apps/bridge", "github.com");
         assert!(steps.contains("https://github.com/apps/bridge/installations/new"));
         assert!(steps.contains("url         = \"https://github.com/my-org/*\""));

@@ -114,9 +114,9 @@ do_install() {
 
   if [ -e "$service_definition" ]; then
     # Points the unit at the new credential-bridged and restarts the daemon.
-    "$bin_dir/credential-bridge-ctl" daemon install
+    "$bin_dir/credential-bridge-ctl" service install
   else
-    echo "next: credential-bridge-ctl init, profile add dev, profile key add dev --all, daemon install,"
+    echo "next: credential-bridge-ctl init, profile add dev, profile key add dev --all, service install,"
     echo "      server add NAME --profile dev, server ssh-config NAME, check (see README.md)"
   fi
 
@@ -128,6 +128,8 @@ do_install() {
 
 do_uninstall() {
   if [ -e "$service_definition" ] && [ -x "$bin_dir/credential-bridge-ctl" ]; then
+    # daemon, not service: the installed ctl may be older than 0.4.0, which knows only
+    # daemon; newer ones take both.
     "$bin_dir/credential-bridge-ctl" daemon uninstall
   fi
   for program in $programs; do

@@ -379,7 +379,7 @@ fn list_text(ctx: &Context, config: &Config, live: &Live, os: TargetOs) -> Strin
     if *live == Live::NotRunning {
         out.push_str(
             "\nthe daemon is not running: tool and unlock state unknown → credential-bridge-ctl \
-             daemon start\n",
+             service start\n",
         );
     }
     let unused: Vec<&str> = VaultKind::ALL
@@ -814,7 +814,7 @@ fn setup_keepassxc(
         Err(ControlError::NotRunning(_)) => {
             report.push(
                 Line::warn("daemon", "not running; it reads [vault.keepassxc] when it starts")
-                    .with_hint(format!("credential-bridge-ctl daemon start, then {unlock_hint}")),
+                    .with_hint(format!("credential-bridge-ctl service start, then {unlock_hint}")),
             );
             return Ok(());
         }

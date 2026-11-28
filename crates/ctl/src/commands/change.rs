@@ -22,10 +22,10 @@ use crate::report::{Line, Report};
 /// The hint for settings the daemon reads only when it starts (`[daemon]`, `[vault]`)
 /// and for a daemon of another version. A restart drops unlock sessions and approvals.
 pub(crate) const RESTART_HINT: &str =
-    "credential-bridge-ctl daemon stop && credential-bridge-ctl daemon start";
+    "credential-bridge-ctl service stop && credential-bridge-ctl service start";
 
 /// The hint when the running daemon has not loaded the configuration file as it is.
-pub(crate) const RELOAD_HINT: &str = "credential-bridge-ctl daemon reload";
+pub(crate) const RELOAD_HINT: &str = "credential-bridge-ctl service reload";
 
 /// The result of a change that did something (or, with `--dry-run`, would do).
 #[derive(Debug)]
@@ -229,7 +229,7 @@ pub(crate) fn reload_line(daemon: &DaemonConfig) -> Line {
     match reload_daemon(daemon) {
         Ok(true) => Line::ok("daemon", "reloaded the configuration"),
         Ok(false) => Line::warn("daemon", "not running; it reads the configuration when it starts")
-            .with_hint("credential-bridge-ctl daemon start"),
+            .with_hint("credential-bridge-ctl service start"),
         Err(error) => reload_failed_line(&error),
     }
 }
@@ -453,7 +453,7 @@ mod tests {
         assert!(report.text.contains("unchanged"));
     }
 
-    /// A reload that failed after a change points to `daemon reload`, not to a restart.
+    /// A reload that failed after a change points to `service reload`, not to a restart.
     #[test]
     fn failed_reloads_hint_at_daemon_reload() {
         let (_dir, ctx) = context();
@@ -471,7 +471,7 @@ mod tests {
         assert!(
             report.text.contains(
                 "⚠ daemon               reload failed: the configuration changed while it was read\n  \
-                 \x20                    → credential-bridge-ctl daemon reload\n"
+                 \x20                    → credential-bridge-ctl service reload\n"
             ),
             "{}",
             report.text

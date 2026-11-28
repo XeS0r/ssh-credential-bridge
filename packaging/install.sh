@@ -80,6 +80,8 @@ if [ "$action" = uninstall ]; then
     echo "credential-bridge is not installed in $prefix" >&2
     exit 1
   fi
+  # daemon, not service: the installed ctl may be older than 0.4.0, which knows only
+  # daemon; newer ones take both.
   "$ctl" daemon uninstall >/dev/null 2>&1 && echo "✓ service removed" || true
   while IFS= read -r file; do
     rm -f "$prefix/$file"
@@ -123,7 +125,7 @@ version=$("$ctl" --version 2>/dev/null | cut -d' ' -f2)
 if $updating; then
   echo "✓ updated credential-bridge $version in $prefix"
   # A service that is set up gets reinstalled, which restarts the daemon.
-  if [ -e "$service_definition" ] && "$ctl" daemon install >/dev/null 2>&1; then
+  if [ -e "$service_definition" ] && "$ctl" service install >/dev/null 2>&1; then
     echo "✓ service restarted"
   fi
 else
@@ -143,7 +145,7 @@ Next (see README.md):
   credential-bridge-ctl init                    # finds your agents, writes the configuration
   credential-bridge-ctl profile add dev
   credential-bridge-ctl profile key add dev --all       # every key of every agent
-  credential-bridge-ctl daemon install
+  credential-bridge-ctl service install
   credential-bridge-ctl server add NAME --profile dev
   credential-bridge-ctl server ssh-config NAME  # add what it prints to ~/.ssh/config
   credential-bridge-ctl check

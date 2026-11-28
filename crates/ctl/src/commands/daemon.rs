@@ -1,4 +1,4 @@
-//! Commands that talk to the daemon: `daemon alive`, `daemon reload`, `server keys`,
+//! Commands that talk to the daemon: `service alive`, `service reload`, `server keys`,
 //! `server token`, `vault unlock`, `vault lock`.
 
 use std::io::{BufRead as _, Read as _};
@@ -23,13 +23,13 @@ use crate::cli::{KeysArgs, ServerTokenArgs, UnlockArgs, VaultLockArgs};
 use crate::control::ControlError;
 use crate::report::{Line, Report};
 
-/// How long `daemon alive` waits for the socket.
+/// How long `service alive` waits for the socket.
 const ALIVE_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// `daemon alive`: [`credential_bridge_platform::socket::is_listening`] on the agent
+/// `service alive`: [`credential_bridge_platform::socket::is_listening`] on the agent
 /// socket with a 200 ms timeout. No output. The socket is `[daemon] socket` read on its
 /// own ([`credential_bridge_config::daemon_settings`]), so a mistake elsewhere in the
-/// configuration does not make `daemon alive` check the wrong socket.
+/// configuration does not make `service alive` check the wrong socket.
 pub fn alive(config: Option<PathBuf>) -> ExitCode {
     let Ok(paths) = Paths::discover() else { return ExitCode::FAILURE };
     let path = config.unwrap_or_else(|| paths.config_file.clone());
@@ -42,7 +42,7 @@ fn alive_at(path: &std::path::Path, paths: &Paths) -> ExitCode {
     if is_listening(&socket, ALIVE_TIMEOUT) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
-/// `daemon reload`: control request `Reload`. The daemon re-reads its configuration
+/// `service reload`: control request `Reload`. The daemon re-reads its configuration
 /// file; if that is invalid it keeps the old one and says why. Afterwards the paths the
 /// daemon uses are compared with `[daemon]` and `[vault.keepassxc]`, which change only on
 /// a restart. Exit code 1 if it did not reload.
@@ -53,7 +53,7 @@ pub fn daemon_reload(ctx: &Context, report: &mut Report) -> ExitCode {
         Ok(true) => None,
         Ok(false) => Some(
             Line::fail("daemon", "not running; it reads the configuration when it starts")
-                .with_hint("credential-bridge-ctl daemon start"),
+                .with_hint("credential-bridge-ctl service start"),
         ),
         Err(ControlError::Daemon(error)) => Some(
             Line::fail(
@@ -358,7 +358,7 @@ mod tests {
             ),
         );
         assert!(load_config(&ctx).is_err());
-        // Also `log`, `daemon install` and the vault commands find the custom paths.
+        // Also `log`, `service install` and the vault commands find the custom paths.
         let daemon = daemon_config(&ctx, None);
         assert_eq!((daemon.control_socket, daemon.socket), (socket.clone(), ctx.paths.agent_socket.clone()));
         assert_eq!(daemon.audit_log, ctx.paths.home.join("elsewhere.log"));
@@ -380,7 +380,7 @@ mod tests {
         let mut report = Report::default();
         assert_eq!(daemon_reload(&ctx, &mut report), ExitCode::FAILURE);
         assert!(report.text.contains("✗ daemon               not running"), "{}", report.text);
-        assert!(report.text.contains("→ credential-bridge-ctl daemon start\n"), "{}", report.text);
+        assert!(report.text.contains("→ credential-bridge-ctl service start\n"), "{}", report.text);
     }
 
     /// After a reload, sockets and KeePassXC files the daemon still uses from before a

@@ -3,11 +3,11 @@
 use std::path::{Path, PathBuf};
 
 /// The command ssh runs in `Match exec` to see whether the daemon is up.
-pub const ALIVE_COMMAND: &str = "credential-bridge-ctl daemon alive";
+pub const ALIVE_COMMAND: &str = "credential-bridge-ctl service alive";
 
 /// The snippet printed by `server ssh-config` (`docs/architecture.md`, section "ssh configuration"):
 /// `IdentityAgent` for all hosts and `ForwardAgent` for `servers`; with `fallback`, the
-/// `Match exec "credential-bridge-ctl daemon alive"` form followed by a `Host *` block using the
+/// `Match exec "credential-bridge-ctl service alive"` form followed by a `Host *` block using the
 /// fallback agent. Socket paths are written with `~` where they are under `home`. Pure.
 ///
 /// The `Match` form uses `originalhost`, which compares the name given on the command
@@ -210,8 +210,8 @@ mod tests {
         );
         assert_eq!(
             text,
-            "Match exec \"credential-bridge-ctl daemon alive\"\n  IdentityAgent ~/.local/state/credential-bridge/agent.sock\n\
-             Match originalhost buildserver,devbox exec \"credential-bridge-ctl daemon alive\"\n  \
+            "Match exec \"credential-bridge-ctl service alive\"\n  IdentityAgent ~/.local/state/credential-bridge/agent.sock\n\
+             Match originalhost buildserver,devbox exec \"credential-bridge-ctl service alive\"\n  \
              ForwardAgent ~/.local/state/credential-bridge/agent-forward.sock\n\n\
              Host *\n  IdentityAgent ~/.1password/agent.sock\n"
         );

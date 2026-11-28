@@ -60,10 +60,10 @@ pub enum Command {
     /// Change `[gpg]` and print the gpg setup for a server.
     #[command(subcommand)]
     Gpg(GpgCommand),
-    /// Change `[daemon]` paths, reload the configuration and manage the daemon service
-    /// (systemd user unit or launchd agent).
-    #[command(subcommand)]
-    Daemon(DaemonCommand),
+    /// Run the daemon as a service (systemd user unit or launchd agent), see its logs,
+    /// reload the configuration and change `[daemon]` paths.
+    #[command(subcommand, alias = "daemon")]
+    Service(ServiceCommand),
     /// Write man pages for credential-bridge-ctl and its subcommands into a directory.
     #[command(hide = true)]
     GenerateMan(GenerateManArgs),
@@ -518,19 +518,19 @@ pub enum ConfigCommand {
     Edit,
 }
 
-/// `daemon …`.
+/// `service …`.
 #[derive(Debug, Subcommand)]
-pub enum DaemonCommand {
-    /// Set `[daemon]` paths; they take effect when the daemon restarts.
-    Set(DaemonSetArgs),
+pub enum ServiceCommand {
+    #[command(flatten)]
+    Unit(UnitCommand),
     /// Make the running daemon re-read the configuration file (as `SIGHUP` does).
     ///
     /// Unlock sessions and approvals stay (approvals are forgotten if profiles or servers
     /// changed). `[daemon]` and `[vault]` settings take effect only when the daemon
     /// restarts. An invalid file is refused and the daemon keeps the configuration it had.
     Reload,
-    #[command(flatten)]
-    Service(ServiceCommand),
+    /// Set `[daemon]` paths; they take effect when the daemon restarts.
+    Set(DaemonSetArgs),
     /// Exit 0 within milliseconds if the daemon accepts connections (for `Match exec`
     /// in the ssh config snippet; not listed in the help).
     #[command(hide = true)]
@@ -553,7 +553,7 @@ pub enum DaemonKeyArg {
     AuditLog,
 }
 
-/// Arguments of `daemon set`.
+/// Arguments of `service set`.
 #[derive(Debug, Clone, Args)]
 pub struct DaemonSetArgs {
     /// The local agent socket (`IdentityAgent`).
@@ -586,6 +586,19 @@ pub enum AgentCommand {
     Set(AgentSetArgs),
     /// Remove an upstream agent; refused while add_to or a profile names it.
     Remove(NameWriteArgs),
+    /// Find ssh agents on this machine (SSH_AUTH_SOCK, 1Password, gpg-agent) that are
+    /// not configured yet, and add those you accept.
+    Detect(DetectArgs),
+}
+
+/// Arguments of `agent detect` and `source detect`.
+#[derive(Debug, Clone, Args)]
+pub struct DetectArgs {
+    /// Add everything found without asking (also what happens without a terminal).
+    #[arg(long, short)]
+    pub yes: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
 }
 
 /// Arguments of `agent add`.
@@ -629,6 +642,9 @@ pub enum SourceCommand {
     /// tested right after writing if the daemon runs.
     #[command(subcommand)]
     Add(SourceAddCommand),
+    /// Find gh accounts (on every host gh knows) without a source yet, and add a
+    /// source for each you accept, named after host and login (github.com@octocat).
+    Detect(DetectArgs),
     /// List the sources with kind, host and the rules using them.
     List,
     /// Show one source.
@@ -1294,9 +1310,9 @@ pub struct LogArgs {
     pub json: bool,
 }
 
-/// `daemon install|uninstall|start|stop|status`.
+/// `service install|uninstall|start|stop|status|logs`.
 #[derive(Debug, Subcommand)]
-pub enum ServiceCommand {
+pub enum UnitCommand {
     /// Install and start the service.
     Install,
     /// Stop and remove the service.
@@ -1305,12 +1321,28 @@ pub enum ServiceCommand {
     Start,
     /// Stop the service.
     Stop,
-    /// Show the service state.
+    /// Show the service and, while the daemon answers, its agents, workers, vaults and
+    /// paths as a tree, ending with the next step; exit code 1 if the daemon does not
+    /// answer.
     Status,
+    /// Show the daemon's own log (journald or the launchd log file); what servers used
+    /// is in `log`.
+    Logs(LogsArgs),
+}
+
+/// Arguments of `service logs`.
+#[derive(Debug, Clone, Args)]
+pub struct LogsArgs {
+    /// How many of the last lines to show.
+    #[arg(long, short = 'n', default_value_t = 50, value_name = "N")]
+    pub lines: u32,
+    /// Keep showing new lines as they come.
+    #[arg(long, short)]
+    pub follow: bool,
 }
 
 /// Entry point: dispatches to [`crate::commands`]. Errors are printed to stderr with
-/// exit code 1; `daemon alive` and `check` choose their own exit codes.
+/// exit code 1; `service alive` and `check` choose their own exit codes.
 pub fn main() -> ExitCode {
     // ctl handles vault passwords (`vault unlock`) and GitHub App keys (`source add
     // github --auth app --create`).
@@ -1370,9 +1402,9 @@ mod tests {
             &["server", "keys", "buildserver"],
             &["server", "token", "buildserver", "https://github.com/my-org/app"],
             &["log", "-f"],
-            &["daemon", "install"],
-            &["daemon", "alive"],
-            &["daemon", "reload"],
+            &["service", "install"],
+            &["service", "alive"],
+            &["service", "reload"],
             &["server", "ssh-config", "buildserver"],
             &["server", "ssh-config", "--fallback", "/home/me/.1password/agent.sock"],
             &["server", "add", "devbox", "--profile", "dev", "--no-git-config"],
@@ -1386,10 +1418,10 @@ mod tests {
             &["server", "keys"],
             &["vault", "unlock", "keepassxc", "--ttl", "1h30m", "--password-stdin"],
             &["log", "-n", "10", "--json"],
-            &["daemon", "uninstall"],
-            &["daemon", "start"],
-            &["daemon", "stop"],
-            &["daemon", "status"],
+            &["service", "uninstall"],
+            &["service", "start"],
+            &["service", "stop"],
+            &["service", "status"],
             &["completions", "zsh"],
             &["generate-man", "/tmp/man"],
             &["init"],
@@ -1398,7 +1430,7 @@ mod tests {
             &["config", "path"],
             &["config", "check"],
             &["config", "edit"],
-            &["daemon", "set", "--audit-log", "~/audit.log", "--unset", "forward_socket"],
+            &["service", "set", "--audit-log", "~/audit.log", "--unset", "forward_socket"],
             &["agent", "add", "fido", "~/.ssh/agent.sock", "--add-to"],
             &["agent", "add", "yubikey", "gpgconf:agent-ssh-socket", "--dry-run"],
             &["agent", "list"],
@@ -1543,8 +1575,6 @@ mod tests {
             &["unlock", "bitwarden"],
             &["lock", "bitwarden"],
             &["github-app", "create", "--key", "op://Dev/bridge-app/private-key"],
-            &["service", "install"],
-            &["service", "status"],
             &["alive"],
         ] {
             let error = parse(args).expect_err(&format!("{args:?} should fail"));
@@ -1709,9 +1739,24 @@ mod tests {
         assert!(parse(&["revoke", "build", "gpg"]).is_ok());
         assert!(parse(&["revoke", "build", "gpg", "decrypt"]).is_ok());
         // Hidden from the help, still there.
-        assert!(parse(&["daemon", "alive"]).is_ok());
-        let help = Cli::command().find_subcommand("daemon").unwrap().clone().render_help().to_string();
+        assert!(parse(&["service", "alive"]).is_ok());
+        let help = Cli::command().find_subcommand("service").unwrap().clone().render_help().to_string();
         assert!(!help.contains("alive"), "{help}");
+        // daemon is the name before 0.4.0: ssh configs run `daemon alive` in Match exec.
+        for args in [&["daemon", "alive"][..], &["daemon", "install"], &["daemon", "reload"]] {
+            let service = [&["service"][..], &args[1..]].concat();
+            assert_eq!(
+                format!("{:?}", parse(args).unwrap().command),
+                format!("{:?}", parse(&service).unwrap().command)
+            );
+        }
+        let root = Cli::command().render_help().to_string();
+        let listed = |name: &str| root.lines().any(|line| line.trim_start().starts_with(&format!("{name} ")));
+        assert!(listed("service") && !listed("daemon"), "{root}");
+        assert!(matches!(
+            parse(&["service", "logs", "-n", "10", "-f"]).unwrap().command,
+            Command::Service(ServiceCommand::Unit(UnitCommand::Logs(LogsArgs { lines: 10, follow: true })))
+        ));
         assert!(parse(&["revoke", "build", "ssh"]).is_err(), "a key");
     }
 
@@ -1817,21 +1862,21 @@ mod tests {
         };
         assert_eq!((lock.vault, lock.all), (None, true));
         assert!(matches!(
-            parse(&["daemon", "install"]).unwrap().command,
-            Command::Daemon(DaemonCommand::Service(ServiceCommand::Install))
+            parse(&["service", "install"]).unwrap().command,
+            Command::Service(ServiceCommand::Unit(UnitCommand::Install))
         ));
         assert!(matches!(
-            parse(&["daemon", "alive"]).unwrap().command,
-            Command::Daemon(DaemonCommand::Alive)
+            parse(&["service", "alive"]).unwrap().command,
+            Command::Service(ServiceCommand::Alive)
         ));
         assert!(matches!(
-            parse(&["daemon", "reload"]).unwrap().command,
-            Command::Daemon(DaemonCommand::Reload)
+            parse(&["service", "reload"]).unwrap().command,
+            Command::Service(ServiceCommand::Reload)
         ));
-        assert!(parse(&["daemon", "reload", "now"]).is_err());
+        assert!(parse(&["service", "reload", "now"]).is_err());
         assert!(matches!(
-            parse(&["daemon", "set", "--socket", "/run/a.sock"]).unwrap().command,
-            Command::Daemon(DaemonCommand::Set(_))
+            parse(&["service", "set", "--socket", "/run/a.sock"]).unwrap().command,
+            Command::Service(ServiceCommand::Set(_))
         ));
     }
 

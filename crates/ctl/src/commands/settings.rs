@@ -1,4 +1,4 @@
-//! `daemon set` and `gpg set|remove`: the single-table sections. `[vault.keepassxc]`
+//! `service set` and `gpg set|remove`: the single-table sections. `[vault.keepassxc]`
 //! is written by `vault setup` and `vault forget` ([`super::vault`]).
 
 use anyhow::bail;
@@ -9,7 +9,7 @@ use super::change::{apply, apply_described, path_value, socket_value};
 use crate::cli::{DaemonKeyArg, DaemonSetArgs, GpgSetArgs, WriteArgs};
 use crate::report::Report;
 
-/// `daemon set`. Like `vault setup`, it does not reload a running daemon: it reads these
+/// `service set`. Like `vault setup`, it does not reload a running daemon: it reads these
 /// settings when it starts, and [`apply`] says so.
 pub fn daemon_set(ctx: &Context, args: &DaemonSetArgs, report: &mut Report) -> anyhow::Result<()> {
     let mut values: Vec<(DaemonKey, Option<String>)> = Vec::new();

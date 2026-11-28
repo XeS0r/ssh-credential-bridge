@@ -20,6 +20,9 @@ use crate::report::{Line, Report, Status};
 /// Runs a `source` subcommand.
 pub fn source(ctx: &Context, command: &SourceCommand, report: &mut Report) -> anyhow::Result<()> {
     match command {
+        SourceCommand::Detect(args) => {
+            super::detect::detect_command(ctx, super::detect::Areas::SOURCES, args, report)
+        }
         SourceCommand::Add(SourceAddCommand::Github(args)) if args.create => {
             if args.auth != GithubAuth::App {
                 bail!("--create is only used with --auth app");
@@ -868,7 +871,7 @@ mod tests {
         assert!(
             error.contains(
                 "the daemon's configuration has nothing to resolve for source gl; it may not have reloaded \
-                 (credential-bridge-ctl daemon reload)"
+                 (credential-bridge-ctl service reload)"
             ),
             "{error}"
         );
@@ -884,9 +887,9 @@ mod tests {
             report.text
         );
         assert!(
-            report
-                .text
-                .contains("→ credential-bridge-ctl daemon reload, then credential-bridge-ctl source test fj"),
+            report.text.contains(
+                "→ credential-bridge-ctl service reload, then credential-bridge-ctl source test fj"
+            ),
             "{}",
             report.text
         );

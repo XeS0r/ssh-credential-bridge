@@ -40,7 +40,7 @@ pub(crate) fn probe(config: &Config, server: &Server, shell: &dyn RemoteShell) -
         Ok(paths) => probe_running(config, server, shell, &paths, AUDIT_WAIT),
         Err(ControlError::NotRunning(_)) => Line::warn(LABEL, "skipped: the daemon is not running")
             .with_hint(format!(
-                "credential-bridge-ctl daemon start, then credential-bridge-ctl check {}",
+                "credential-bridge-ctl service start, then credential-bridge-ctl check {}",
                 server.name
             )),
         Err(error) => Line::warn(LABEL, format!("skipped: {error}")),

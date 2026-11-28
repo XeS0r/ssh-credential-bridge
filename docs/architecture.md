@@ -113,9 +113,9 @@ credential-bridged run         core: the only process with the sockets
   and rules apply at once; otherwise the request is refused ("the server's configuration
   changed; reconnect") and the connection ends, since keys it listed, approvals and a
   gpg tunnel belong to the old profile. Changes to `[daemon]` and `[vault]` take effect
-  only after a restart, so ctl does not reload for them. `ctl daemon reload` sends the
-  same reload as control request Reload; unlike a restart (`daemon stop`,
-  `daemon start`) it keeps unlock sessions and the sockets. `SIGTERM` stops accepting,
+  only after a restart, so ctl does not reload for them. `ctl service reload` sends the
+  same reload as control request Reload; unlike a restart (`service stop`,
+  `service start`) it keeps unlock sessions and the sockets. `SIGTERM` stops accepting,
   ends agent and control connections that wait for their next request at once, gives
   requests being handled 2 seconds to finish and aborts the rest, shuts the workers
   down, writes the queued audit events (joining the writer thread) and removes the
@@ -606,12 +606,18 @@ server cannot ask for another account. Without `user` the active account is used
 `gh auth switch` changes for every server at once: `ctl check` warns about such a source
 while gh has several accounts for its host, and fails for a `user` gh does not have
 (both from `gh auth status --json hosts`, which lists logins, never tokens). `ctl init`
-proposes one source per account: `github` for the active one, `github-<login>` for the
-others. A gh token carries the rights of the whole account; only a GitHub App source
-limits a token to one repository. `crates/forge` holds the HTTP client (rustls, no
-redirects, 1 MiB responses) and the token cache, keyed by the source's name and its
-configuration, so a reload that changes a reference never hands out the old token.
-Expired tokens and installation ids are dropped from the caches.
+and `ctl source detect` propose one source per account on every host, named `host@login`
+(`github.com@octocat`), whichever account is active. Several sources may use the same
+account on purpose, e.g. one with `confirm = "always"` for the rules of sensitive
+repositories and one without; detection only brings each account in once and leaves an
+account alone that already has a source with its host and `user` (a source without
+`user` follows whichever account is active, so it is not the same). gh before 2.103 does
+not know `--no-refresh`; ctl then asks again without it. A gh token carries the rights
+of the whole account; only a GitHub App source limits a token to one repository.
+`crates/forge` holds the HTTP client (rustls, no redirects, 1 MiB responses) and the
+token cache, keyed by the source's name and its configuration, so a reload that changes
+a reference never hands out the old token. Expired tokens and installation ids are
+dropped from the caches.
 
 `erase` from git drops the git worker's cached token; `store` is ignored. `erase` never
 reaches `gh` or a local credential helper: it carries only host and path, and helpers
@@ -640,7 +646,7 @@ vault again and, while it stays locked, fails with its unlock hint:
   cannot be reached or does not answer within 5 seconds, the lock still succeeds and the
   daemon logs a warning.
 
-A reload (`SIGHUP`, `daemon reload`) drops the cached tokens of every source it removed
+A reload (`SIGHUP`, `service reload`) drops the cached tokens of every source it removed
 or changed in any way (sources are compared as a whole: type, auth, host, API URL, App
 ID, secret reference, `max_permissions`, `cache`), with the same Forget request and the
 same rules for a git worker that does not run or cannot be reached. Keying the cache by
@@ -938,25 +944,25 @@ Host buildserver devbox
 ```
 
 With a fallback when the daemon is not running (the first match wins, so `Match` comes
-first; `daemon alive` runs on every ssh call and must answer within milliseconds;
+first; `service alive` runs on every ssh call and must answer within milliseconds;
 `Match originalhost` compares the name typed on the command line, as `Host` does):
 
 ```text
-Match exec "credential-bridge-ctl daemon alive"
+Match exec "credential-bridge-ctl service alive"
   IdentityAgent ~/.local/state/credential-bridge/agent.sock
-Match originalhost buildserver,devbox exec "credential-bridge-ctl daemon alive"
+Match originalhost buildserver,devbox exec "credential-bridge-ctl service alive"
   ForwardAgent ~/.local/state/credential-bridge/agent-forward.sock
 
 Host *
   IdentityAgent ~/.1password/agent.sock
 ```
 
-`daemon alive` checks whether the agent socket accepts connections. It reads only
+`service alive` checks whether the agent socket accepts connections. It reads only
 `[daemon]` from the configuration, so a mistake elsewhere in the file does not make it
 look at the wrong socket; without the key, or if the file is not valid TOML, it checks
 the default socket (`ctl check` names the error). Every ctl command that talks to the
 daemon or reads its audit log reads `[daemon]` the same way when the file does not load,
-so `daemon reload` still reaches a daemon with a custom `control_socket` and shows why
+so `service reload` still reaches a daemon with a custom `control_socket` and shows why
 it refused the file.
 
 Verified in OpenSSH (`ssh.c`): `IdentityAgent` sets `SSH_AUTH_SOCK` for the ssh process,
@@ -1017,8 +1023,8 @@ access [SERVER…] [--list | --by server|key|source | --json] [--offline]
 grant  SERVER ssh KEY… | git URL --source NAME | gpg OPS [--key KEY…]  [--shared|--own]
 revoke SERVER ssh KEY… | git URL | gpg [OPS]                           [--shared|--own]
 config show | path | check | edit
-agent add | list | set | remove
-source add github|gitlab|forgejo|gitea|helper | list | show | test | set | remove
+agent add | list | set | remove | detect
+source add github|gitlab|forgejo|gitea|helper | list | show | test | set | remove | detect
        (source add github NAME --auth app --create: a new GitHub App)
 profile add [--from P] | list | show | remove
 profile rule add | list | set | move | remove
@@ -1028,8 +1034,8 @@ profile hops     profile signing
 server add | list | show | set | remove | uninstall | ssh-config | keys | token
 vault list | show | setup | forget | unlock | lock
 gpg setup | set | remove
-daemon set | reload | install | uninstall | start | stop | status
-       (daemon alive, for Match exec in the ssh config snippet, is not in the help)
+service install | uninstall | start | stop | status | logs | reload | set
+       (service alive, for Match exec in the ssh config snippet, is not in the help)
 ```
 
 ```console
@@ -1169,19 +1175,27 @@ $ credential-bridge-ctl log -f
   skips it, the latter with a note. A daemon that answers with nothing to resolve for a
   source that resolves something, or does not know the source at all, has not loaded it
   (for example after a failed reload): `source test` fails and `source add` warns, both
-  with the hint `daemon reload`.
-- `daemon reload` sends control request Reload, so the daemon re-reads its configuration
-  file now; an invalid file is refused with the daemon's message (the old configuration
-  stays) and the hint `config check`, a daemon that is not running with the hint
-  `daemon start`, both with exit code 1. Afterwards it compares the sockets and the
-  audit log the daemon reports (Ping) with `[daemon]`, and its KeePassXC database and
-  key file with `[vault.keepassxc]`, and says to restart for those that differ (`check`
-  does the same). Wherever the daemon has not loaded the file as it is (a failed reload
-  after a change, a source it does not know), ctl hints `daemon reload`; it hints a
-  restart only for `[daemon]`, `[vault]` and a daemon of another version.
-- `daemon install|uninstall|start|stop|status` manage the systemd user unit or launchd
-  agent; `daemon alive` is the `Match exec` check of the
-  [ssh configuration](#ssh-configuration).
+  with the hint `service reload`.
+- `service reload` sends control request Reload, so the daemon re-reads its
+  configuration file now; an invalid file is refused with the daemon's message (the old
+  configuration stays) and the hint `config check`, a daemon that is not running with
+  the hint `service start`, both with exit code 1. Afterwards it compares the sockets
+  and the audit log the daemon reports (Ping) with `[daemon]`, and its KeePassXC
+  database and key file with `[vault.keepassxc]`, and says to restart for those that
+  differ (`check` does the same). Wherever the daemon has not loaded the file as it is
+  (a failed reload after a change, a source it does not know), ctl hints
+  `service reload`; it hints a restart only for `[daemon]`, `[vault]` and a daemon of
+  another version.
+- `service install|uninstall|start|stop|status|logs` manage the systemd user unit or
+  launchd agent; `service alive` is the `Match exec` check of the
+  [ssh configuration](#ssh-configuration). `service status` shows the service and, while
+  the daemon answers (control request Status), the configuration it loaded, whether the
+  proxy is locked, the agents with their key counts, the workers (idle ones start when
+  needed; a degraded sandbox is a warning), the vaults the configuration uses as
+  `vault list` shows them, and the paths, as a tree with the next step; it exits 1 when
+  the daemon does not answer, and still asks the daemon when the service manager cannot
+  be asked. `service logs` runs `journalctl --user-unit` or `tail` on the launchd log
+  file.
 - **Changing the configuration.** Every changing command runs one pipeline: open the
   file with `ConfigDocument` (`crates/config`, `edit`, on `toml_edit`), apply a typed
   edit for the section (upstreams, `add_to`, sources of every kind, profile fields,
@@ -1189,7 +1203,7 @@ $ credential-bridge-ctl log -f
   validate the text exactly as the daemon would, and only then save it atomically (mode
   0600, a symbolic link kept, a read-only target refused) and ask a running daemon to
   reload (or say that it is not running, or that the reload failed, with the hint
-  `daemon reload`). The file is read once per change, and the result validated once and
+  `service reload`). The file is read once per change, and the result validated once and
   saved as validated. A change of only `[daemon]` or `[vault]` does not reload (the
   daemon reads them when it starts; ctl says to restart it). The git setup of every
   server (its git hosts and signing) is compared before and after, and servers whose
@@ -1253,14 +1267,30 @@ $ credential-bridge-ctl log -f
   and it refuses to run without a terminal. The copy is removed after a successful save
   or when nothing changed; otherwise (abort, a failing editor or save) it is kept and
   named.
-- **`init`** looks for agents (`SSH_AUTH_SOCK`, the 1Password agent, gpg-agent's ssh
-  socket from `gpgconf`; never the proxy's own sockets, default or configured) and
-  `gh auth status`, shows the proposal and asks per item (accept, change, skip; end of
-  input aborts); `--yes` or no terminal writes the proposal. It refuses an existing file
-  unless `--force`, which validates the new file first and then keeps a timestamped
-  backup (a new name for each, never replacing one), and writes `version = 2`, the
-  agents, `add_to`, `[source.github]` and a comment with the next commands. Validation
-  refuses an upstream whose socket is `daemon.socket` or `daemon.forward_socket`.
+- **`init`**, **`agent detect`**, **`source detect`** share one detection: agents
+  (`SSH_AUTH_SOCK`, the 1Password agent, gpg-agent's ssh socket from `gpgconf`; never
+  the proxy's own sockets, default or configured), gpg-agent's extra socket for `[gpg]`
+  (init only), and the gh accounts of every host from `gh auth status --json hosts`
+  (logins only), one source each, named `host@login` (`github.com@octocat`; the host in
+  lower case, the login as gh has it, anything else a source name cannot hold as `-`).
+  What the file has already is left out: an upstream with the same socket, `add_to` and
+  `[gpg]` once set, a gh source with the same host and `user`; a name that is taken gets
+  `-2`, `-3`. Where `ssh-add` goes is asked about while `add_to` is not set: the
+  proposal is the agent in `SSH_AUTH_SOCK`, whatever it is (also when renamed, not when
+  its socket is changed, and also when it is configured already), with the other agents,
+  found or configured, listed; without one there is no proposal and only an answer sets
+  one. Whether that agent takes keys is the user's call. A changed name or socket is
+  checked at once as the configuration check does (names valid and free; sockets a
+  gpgconf socket name or a path within the length limit that is not the proxy's own) and
+  asked again. On a terminal init first asks whether to detect at all, then each area is
+  shown as a tree with a question per item (accept, change, skip; end of input aborts),
+  then a summary and whether to write; `--yes` or no terminal takes everything found.
+  The detect commands write what was accepted as one change. init refuses an existing
+  file unless `--force`, which validates the new file first and then keeps a timestamped
+  backup (a new name for each, never replacing one), and writes `version = 2`, what was
+  accepted and a comment with the next commands; its output ends with the next steps,
+  `service install` first while no daemon answers. Validation refuses an upstream whose
+  socket is `daemon.socket` or `daemon.forward_socket`.
 
 ### The probe
 
