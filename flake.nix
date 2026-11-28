@@ -343,26 +343,31 @@
         // remotes
         // testbox;
 
-        apps = {
-          default = flake-utils.lib.mkApp {
-            drv = bundle;
-            name = "credential-bridge-ctl";
+        apps =
+          let
+            # An app with the description `nix flake show` prints.
+            app = description: args: flake-utils.lib.mkApp args // { meta.description = description; };
+          in
+          {
+            default = app "credential-bridge-ctl, the control tool" {
+              drv = bundle;
+              name = "credential-bridge-ctl";
+            };
+            credential-bridged = app "The credential-bridge daemon" {
+              drv = bundle;
+              name = "credential-bridged";
+            };
+            install = app "Install credential-bridge for the current user" { drv = mkInstaller "install"; };
+            uninstall = app "Remove what install put in place" { drv = mkInstaller "uninstall"; };
+            fuzz = app "Run every fuzz target, or reproduce a crash" { drv = fuzz; };
+            links = app "Check every link in the Markdown files, external ones too" { drv = links; };
+          }
+          // lib.optionalAttrs (testbox ? vm) {
+            vm = app "Start a throwaway NixOS VM for manual tests" {
+              drv = testbox.vm;
+              name = "run-testbox-vm";
+            };
           };
-          credential-bridged = flake-utils.lib.mkApp {
-            drv = bundle;
-            name = "credential-bridged";
-          };
-          install = flake-utils.lib.mkApp { drv = mkInstaller "install"; };
-          uninstall = flake-utils.lib.mkApp { drv = mkInstaller "uninstall"; };
-          fuzz = flake-utils.lib.mkApp { drv = fuzz; };
-          links = flake-utils.lib.mkApp { drv = links; };
-        }
-        // lib.optionalAttrs (testbox ? vm) {
-          vm = flake-utils.lib.mkApp {
-            drv = testbox.vm;
-            name = "run-testbox-vm";
-          };
-        };
 
         checks = {
           inherit credential-bridge;
