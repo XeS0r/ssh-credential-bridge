@@ -6,13 +6,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::secret::SecretBytes;
 
-/// What the profile allows beyond housekeeping commands (`gpg = ["sign", "decrypt"]`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+/// What the profile allows beyond housekeeping commands (`gpg = ["sign", "decrypt"]`, or
+/// `gpg = { allow = […], keys = […] }`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct GpgPolicy {
     /// Allow `PKSIGN`.
     pub sign: bool,
     /// Allow `PKDECRYPT`.
     pub decrypt: bool,
+    /// `keys`: the keygrips (40 upper-case hex digits) that may be used and that the
+    /// server may learn about; `None` for every key of the gpg-agent.
+    pub keys: Option<Vec<String>>,
+}
+
+impl GpgPolicy {
+    /// Sign and/or decrypt with every key.
+    pub fn new(sign: bool, decrypt: bool) -> GpgPolicy {
+        GpgPolicy { sign, decrypt, keys: None }
+    }
 }
 
 /// Identifies one tunnel; chosen by the core, unique for the worker's lifetime.

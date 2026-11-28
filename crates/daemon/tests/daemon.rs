@@ -1152,6 +1152,10 @@ fn control_names_the_paths_in_use() {
     assert_eq!(paths(&s), expected, "the audit log and the database change on a restart only");
 }
 
+/// Keygrips the fake gpg-agent holds.
+const GRIP_A: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+const GRIP_B: &str = "89ABCDEF0123456789ABCDEF0123456789ABCDEF";
+
 /// A fake gpg-agent on `path`: greeting, then fixed answers.
 fn fake_gpg_agent(path: &Path) {
     let listener = UnixListener::bind(path).unwrap();
@@ -1170,11 +1174,19 @@ fn fake_gpg_agent(path: &Path) {
                     pending.extend_from_slice(&buf[..n]);
                     while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                         let line: Vec<u8> = pending.drain(..=pos).collect();
-                        let reply: &[u8] = match line.as_slice() {
-                            b"GETINFO version\n" => b"D 2.4.7\nOK\n",
-                            _ => b"ERR 1 unexpected\n",
+                        let reply: Vec<u8> = match line.as_slice() {
+                            b"GETINFO version\n" => b"D 2.4.7\nOK\n".to_vec(),
+                            b"PKSIGN\n" => b"D (7:sig-val)\nOK\n".to_vec(),
+                            b"KEYINFO --list\n" => format!(
+                                "S KEYINFO {GRIP_A} D - - - P - - -\nS KEYINFO {GRIP_B} D - - - P - - -\nOK\n"
+                            )
+                            .into_bytes(),
+                            line if line.starts_with(b"SIGKEY ") || line.starts_with(b"HAVEKEY ") => {
+                                b"OK\n".to_vec()
+                            }
+                            _ => b"ERR 1 unexpected\n".to_vec(),
                         };
-                        stream.write_all(reply).unwrap();
+                        stream.write_all(&reply).unwrap();
                     }
                 }
             });
@@ -1373,4 +1385,92 @@ audit_log = "{dir}/audit.log"
         .unwrap();
     assert!(!second.status.success());
     assert!(String::from_utf8_lossy(&second.stderr).contains("cannot listen"));
+}
+
+/// `keys` with a single fingerprint: the server sees that key from upstream `a`, not
+/// the rest; `server keys` reports the same.
+#[test]
+fn single_keys_by_fingerprint() {
+    let s = setup();
+    let fingerprint = credential_bridge_config::key_fingerprint(&s.a.key.key_blob).unwrap();
+    let text = std::fs::read_to_string(&s.daemon.config).unwrap();
+    std::fs::write(&s.daemon.config, text.replace("keys = [\"b\"]", &format!("keys = [\"{fingerprint}\"]")))
+        .unwrap();
+    assert!(matches!(control(&s.daemon, &control::Request::Reload), control::Response::Reloaded));
+
+    let mut forward = server_client(&s, b"session-single-key");
+    assert_eq!(list(&mut forward).unwrap(), vec![s.a.key.clone()]);
+    assert_eq!(forward.request(&sign_request(&s.b.key.key_blob)).unwrap(), Message::Failure);
+    assert!(matches!(
+        forward.request(&sign_request(&s.a.key.key_blob)).unwrap(),
+        Message::SignResponse { .. }
+    ));
+    match control(&s.daemon, &control::Request::Keys { server: Some("buildserver".into()) }) {
+        control::Response::Keys(keys) => {
+            assert_eq!(keys.len(), 1, "{keys:?}");
+            assert_eq!(keys[0].upstream, "a");
+            assert!(keys[0].fingerprint.ends_with(&fingerprint.to_string()), "{keys:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A certificate counts by the key inside it: its fingerprint selects the certificate
+/// identity, signatures go through, and `server keys` names the certificate type.
+#[test]
+fn certificates_by_the_fingerprint_of_their_key() {
+    let s = setup();
+    let (cert, key) = FakeAgent::spawn_certificate(s.dir.path().join("cert.sock"), "cert");
+    let fingerprint = key.fingerprint(ssh_key::HashAlg::Sha256);
+    let text = std::fs::read_to_string(&s.daemon.config).unwrap();
+    let text = text.replace("keys = [\"b\"]", &format!("keys = [\"{fingerprint}\"]")).replace(
+        "[gpg]",
+        &format!("[[agent.upstream]]\nname = \"cert\"\nsocket = \"{}\"\n\n[gpg]", cert.socket.display()),
+    );
+    std::fs::write(&s.daemon.config, text).unwrap();
+    assert!(matches!(control(&s.daemon, &control::Request::Reload), control::Response::Reloaded));
+
+    let mut forward = server_client(&s, b"session-certificate");
+    assert_eq!(list(&mut forward).unwrap(), vec![cert.key.clone()], "only the certificate");
+    assert_eq!(
+        forward.request(&sign_request(&cert.key.key_blob)).unwrap(),
+        Message::SignResponse { signature: cert.signature.clone() }
+    );
+    match control(&s.daemon, &control::Request::Keys { server: Some("buildserver".into()) }) {
+        control::Response::Keys(keys) => {
+            assert_eq!(keys.len(), 1, "{keys:?}");
+            assert_eq!(keys[0].upstream, "cert");
+            assert_eq!(keys[0].fingerprint, format!("ssh-ed25519-cert-v01@openssh.com {fingerprint}"));
+            assert_eq!(keys[0].comment, "cert-cert");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `gpg = { allow = ["sign"], keys = [A] }`: the server signs with A only and learns
+/// nothing of B, through the sandboxed worker.
+#[test]
+fn gpg_keys_through_the_worker() {
+    let config = CONFIG.replace(
+        "gpg = [\"sign\"]",
+        &format!("gpg = {{ allow = [\"sign\"], keys = [\"{}\"] }}", GRIP_A.to_ascii_lowercase()),
+    );
+    let s = setup_with(&config, &[]);
+    fake_gpg_agent(&s.dir.path().join("gpg-agent.sock"));
+    let mut forward = server_client(&s, b"session-gpg-keys");
+    assert!(matches!(gpg(&mut forward, GpgRequest::Open), GpgReply::Opened(_)), "{}", s.daemon.log_text());
+    let mut input = |line: String| match gpg(&mut forward, GpgRequest::Input(line.into_bytes().into())) {
+        GpgReply::Output(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(input("KEYINFO --list\n".into()), format!("S KEYINFO {GRIP_A} D - - - P - - -\nOK\n"));
+    assert_eq!(input(format!("HAVEKEY {GRIP_B}\n")), "ERR 67108881 No secret key <GPG Agent>\n");
+    assert!(
+        input("PKSIGN\n".into())
+            .starts_with("ERR 67109115 Forbidden <credential-bridge: PKSIGN key not allowed")
+    );
+    assert!(input(format!("SIGKEY {GRIP_B}\n")).starts_with("ERR 67109115"));
+    assert_eq!(input(format!("SIGKEY {GRIP_A}\n")), "OK\n");
+    assert_eq!(input("PKSIGN\n".into()), "D (7:sig-val)\nOK\n");
+    s.daemon.wait_for_audit_all(&[r#""command":"SIGKEY""#, r#""outcome":"denied""#]);
 }

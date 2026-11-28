@@ -56,6 +56,20 @@ pub fn source(ctx: &Context, command: &SourceCommand, report: &mut Report) -> an
             report.show(&source_text(&config, source));
             Ok(())
         }
+        SourceCommand::Set(args) => {
+            let user = args.user.as_deref().filter(|_| !args.no_user);
+            let summary = match user {
+                Some(user) => format!("[source.{}] user = {user}", args.name),
+                None => format!("[source.{}] user removed: the account active in gh", args.name),
+            };
+            let applied = apply(ctx, args.write.dry_run, report, &summary, |doc| {
+                doc.set_source_user(&args.name, user)
+            })?;
+            if let Some(applied) = applied.filter(|_| !args.write.dry_run) {
+                test_after_add(ctx, &applied.config, &args.name, report);
+            }
+            Ok(())
+        }
         SourceCommand::Remove(NameWriteArgs { name, write }) => {
             let summary = format!("[source.{name}] removed");
             apply(ctx, write.dry_run, report, &summary, |doc| doc.remove_source(name))?;
@@ -93,6 +107,9 @@ fn github(args: &GithubSourceArgs) -> anyhow::Result<NewSource> {
     if args.auth != GithubAuth::Pat {
         only(args.token.is_some(), "--token", "pat")?;
     }
+    if args.auth != GithubAuth::Gh {
+        only(args.user.is_some(), "--user", "gh")?;
+    }
     if args.auth == GithubAuth::Gh && args.no_cache {
         bail!("--no-cache is only used with --auth pat or app: the bridge caches no gh tokens");
     }
@@ -104,7 +121,7 @@ fn github(args: &GithubSourceArgs) -> anyhow::Result<NewSource> {
     }
     let host = args.host.clone();
     Ok(match args.auth {
-        GithubAuth::Gh => NewSource::GithubGh { host },
+        GithubAuth::Gh => NewSource::GithubGh { host, user: args.user.clone() },
         GithubAuth::Pat => {
             let token = args.token.as_deref().context("--auth pat needs --token REFERENCE")?;
             NewSource::GithubPat { host, token: secret_ref("--token", token)? }
@@ -310,7 +327,12 @@ fn source_text(config: &Config, source: &Source) -> String {
             ));
         }
         SourceKind::Helper { helper } => out.push_str(&format!("helper           {helper}\n")),
-        SourceKind::GithubGh { .. } => out.push_str("token            from gh auth git-credential\n"),
+        SourceKind::GithubGh { user: Some(user), .. } => {
+            out.push_str(&format!("token            from gh, account {user} (gh auth token --user)\n"));
+        }
+        SourceKind::GithubGh { user: None, .. } => {
+            out.push_str("token            from gh, the active account (gh auth switch changes it)\n");
+        }
     }
     if let Some(cache) = cache_text(source) {
         out.push_str(&format!("cache            {cache}\n"));
@@ -326,7 +348,7 @@ fn source_text(config: &Config, source: &Source) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{HelperSourceArgs, TokenSourceArgs};
+    use crate::cli::{HelperSourceArgs, SourceSetArgs, TokenSourceArgs};
     use credential_bridge_proto::ipc::{WorkerError, WorkerErrorKind};
 
     use crate::commands::test_support::{context, fake_daemon, recording_daemon, write_config};
@@ -344,6 +366,7 @@ mod tests {
             name: name.into(),
             auth,
             host: None,
+            user: None,
             token: None,
             app_id: None,
             private_key: None,
@@ -370,6 +393,46 @@ mod tests {
 
     fn text(ctx: &Context) -> String {
         std::fs::read_to_string(&ctx.config_path).unwrap()
+    }
+
+    #[test]
+    fn gh_accounts_by_user() {
+        let (_dir, ctx) = context();
+        write_config(&ctx, TEXT);
+        let mut work = github("work", GithubAuth::Gh);
+        work.user = Some("andre-work".into());
+        run(&ctx, SourceCommand::Add(SourceAddCommand::Github(work))).unwrap();
+        assert!(
+            text(&ctx).contains("[source.work]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\n")
+        );
+        let show = run(&ctx, SourceCommand::Show(NameArg { name: "work".into() })).unwrap().text;
+        assert!(
+            show.contains("token            from gh, account andre-work (gh auth token --user)"),
+            "{show}"
+        );
+        let show = run(&ctx, SourceCommand::Show(NameArg { name: "github".into() })).unwrap().text;
+        assert!(show.contains("the active account (gh auth switch changes it)"), "{show}");
+
+        let set = |user: Option<&str>, no_user: bool| {
+            SourceCommand::Set(SourceSetArgs {
+                name: "github".into(),
+                user: user.map(str::to_owned),
+                no_user,
+                write: WriteArgs::default(),
+            })
+        };
+        run(&ctx, set(Some("andre"), false)).unwrap();
+        assert!(text(&ctx).contains("[source.github]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre\"\n"));
+        run(&ctx, set(None, true)).unwrap();
+        assert!(text(&ctx).starts_with(TEXT.split("\n\n[profile").next().unwrap()), "{}", text(&ctx));
+        let error = format!("{:#}", run(&ctx, set(Some("-bad"), false)).unwrap_err());
+        assert!(error.contains("not a GitHub login"), "{error}");
+
+        let mut pat = github("ci", GithubAuth::Pat);
+        pat.token = Some("op://CI/github/credential".into());
+        pat.user = Some("andre".into());
+        let error = run(&ctx, SourceCommand::Add(SourceAddCommand::Github(pat))).unwrap_err().to_string();
+        assert_eq!(error, "--user is only used with --auth gh");
     }
 
     #[test]

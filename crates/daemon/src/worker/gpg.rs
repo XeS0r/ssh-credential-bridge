@@ -265,7 +265,10 @@ async fn input(tunnel: &mut Tunnel, data: &[u8]) -> Result<Response, WorkerError
             drop(bytes);
             let turn = read_turn(tunnel, TURN_TIMEOUT).await?;
             tunnel.session.server_turn(&turn).map_err(|error| upstream(&error.to_string()))?;
-            Ok(output(SecretBytes::from_zeroizing(turn.bytes), false))
+            // With `keys`, a list answer keeps only the listed keys.
+            let bytes =
+                tunnel.session.filter_output(turn.bytes).map_err(|error| upstream(&error.to_string()))?;
+            Ok(output(SecretBytes::from_zeroizing(bytes), false))
         }
     }
 }
@@ -384,7 +387,7 @@ mod tests {
         let tunnels: SharedTunnels = Arc::default();
         let (fd, agent) = pair();
         tokio::spawn(fake_agent(agent));
-        let policy = GpgPolicy { sign: true, decrypt: false };
+        let policy = GpgPolicy { sign: true, decrypt: false, keys: None };
         let opened = handle(&tunnels, Request::Open { conn: 1, policy }, Some(fd)).await.unwrap();
         assert_eq!(opened, Response::Opened(b"OK Pleased to meet you\n".to_vec().into()));
 
@@ -469,7 +472,7 @@ mod tests {
     async fn bye_closes_and_open_needs_a_descriptor() {
         let tunnels: SharedTunnels = Arc::default();
         let policy = GpgPolicy::default();
-        assert!(handle(&tunnels, Request::Open { conn: 1, policy }, None).await.is_err());
+        assert!(handle(&tunnels, Request::Open { conn: 1, policy: policy.clone() }, None).await.is_err());
         let (fd, agent) = pair();
         tokio::spawn(fake_agent(agent));
         handle(&tunnels, Request::Open { conn: 2, policy }, Some(fd)).await.unwrap();

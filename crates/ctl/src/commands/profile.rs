@@ -2,14 +2,15 @@
 
 use anyhow::{Context as _, bail};
 use credential_bridge_config::edit::{NewRule, ProfileKey, ProfileSetting};
-use credential_bridge_config::{Config, KeySelection, Profile, SourceKind, UNREGISTERED_PROFILE};
+use credential_bridge_config::{Config, KeyEntry, KeySelection, Profile, SourceKind, UNREGISTERED_PROFILE};
+use credential_bridge_proto::ipc::control::{KeyInfo, Request, Response};
 use credential_bridge_proto::ipc::git::TokenScope;
 
 use super::change::{apply, edit_error};
 use super::check::unregistered_line;
 use super::github_app::parse_permission_list;
 use super::server::profile_text;
-use super::{Context, load_config};
+use super::{Context, gpg_keys, load_config};
 use crate::cli::{
     NameArg, NameWriteArgs, PerArg, ProfileAddArgs, ProfileCommand, ProfileSetArgs, RuleAddArgs, RuleCommand,
     RuleRemoveArgs,
@@ -49,14 +50,211 @@ pub fn profile(ctx: &Context, command: &ProfileCommand, report: &mut Report) -> 
     }
 }
 
-/// Parses `KEY=VALUE` settings; every mistake is reported before anything changes.
-fn settings(values: &[String]) -> anyhow::Result<Vec<ProfileSetting>> {
-    values.iter().map(|value| ProfileSetting::parse(value).map_err(edit_error)).collect()
+/// Parses `KEY=VALUE` settings for profile `name`; every mistake is reported before
+/// anything changes. `ssh.keys` entries are first resolved by [`resolve_keys`],
+/// `gpg.keys` entries by [`resolve_gpg_keys`].
+fn settings(ctx: &Context, name: &str, values: &[String]) -> anyhow::Result<Vec<ProfileSetting>> {
+    let mut agent_keys = None;
+    values
+        .iter()
+        .map(|value| {
+            let value = match value.split_once('=') {
+                Some((key, list)) if key.trim() == ProfileKey::SshKeys.name() => {
+                    let mut lookup = || agent_keys.get_or_insert_with(|| agent_key_list(ctx)).clone();
+                    format!("{}={}", ProfileKey::SshKeys.name(), resolve_keys(ctx, list, &mut lookup)?)
+                }
+                Some((key, list)) if key.trim() == ProfileKey::GpgKeys.name() => {
+                    let (sign, decrypt) = gpg_operations(ctx, name, values);
+                    let keygrips = resolve_gpg_keys(list, sign, decrypt, &mut gpg_keys::secret_keys)?;
+                    format!("{}={keygrips}", ProfileKey::GpgKeys.name())
+                }
+                _ => value.clone(),
+            };
+            ProfileSetting::parse(&value).map_err(edit_error)
+        })
+        .collect()
+}
+
+/// What profile `name` will allow with gpg: a `gpg=` among `values`, else what the
+/// configuration says.
+fn gpg_operations(ctx: &Context, name: &str, values: &[String]) -> (bool, bool) {
+    let given = values.iter().rev().find_map(|value| {
+        let (key, list) = value.split_once('=')?;
+        (key.trim() == ProfileKey::Gpg.name()).then_some(list)
+    });
+    match given {
+        Some(list) => {
+            let words: Vec<&str> = list.split(',').map(str::trim).collect();
+            (words.contains(&"sign"), words.contains(&"decrypt"))
+        }
+        None => load_config(ctx)
+            .ok()
+            .and_then(|config| {
+                config.profiles.get(name).map(|profile| (profile.gpg.sign, profile.gpg.decrypt))
+            })
+            .unwrap_or((false, false)),
+    }
+}
+
+/// The keygrips for the entries of `gpg.keys=LIST` ([`gpg_keys::resolve`]), joined by
+/// commas, each once. `list_keys(None)` lists every secret key, `list_keys(Some(q))` the
+/// ones `q` matches; every key is listed only if an entry has 40 hex digits.
+fn resolve_gpg_keys(
+    list: &str,
+    sign: bool,
+    decrypt: bool,
+    list_keys: &mut dyn FnMut(Option<&str>) -> anyhow::Result<Vec<gpg_keys::GpgKey>>,
+) -> anyhow::Result<String> {
+    let entries: Vec<&str> = list.split(',').map(str::trim).filter(|entry| !entry.is_empty()).collect();
+    let hex = |entry: &&str| entry.len() == 40 && entry.bytes().all(|b| b.is_ascii_hexdigit());
+    // Without gpg a keygrip stays as it is; the configuration check sees it.
+    let all = if entries.iter().any(hex) { list_keys(None).unwrap_or_default() } else { Vec::new() };
+    let mut keygrips: Vec<String> = Vec::new();
+    for entry in entries {
+        let mut query = |entry: &str| list_keys(Some(entry));
+        for keygrip in gpg_keys::resolve(entry, sign, decrypt, &all, &mut query)
+            .map_err(|error| anyhow::anyhow!("gpg.keys: {error:#}"))?
+        {
+            if !keygrips.contains(&keygrip) {
+                keygrips.push(keygrip);
+            }
+        }
+    }
+    Ok(keygrips.join(","))
+}
+
+/// The keys `agent.sock` shows, from the daemon (`server keys`), or why they are not
+/// available.
+fn agent_key_list(ctx: &Context) -> Result<Vec<KeyInfo>, String> {
+    match super::daemon::slow_request(ctx, &Request::Keys { server: None }) {
+        Ok(Response::Keys(keys)) => Ok(keys),
+        Ok(Response::Error(error)) => Err(error.message),
+        Ok(_) => Err("unexpected answer from the daemon".to_owned()),
+        Err(error) => Err(format!("{error:#}")),
+    }
+}
+
+/// Resolves the entries of `ssh.keys=LIST` that the configuration does not take as
+/// written, each into the SHA256 fingerprint of one key:
+///
+/// - a path (starting with `/`, `~/` or `./`, or ending in `.pub`): the public key file;
+/// - otherwise, if it is no upstream name, fingerprint or public key line: the comment
+///   of exactly one key the agents hold (`lookup`, from the daemon).
+///
+/// `all`, `none`, upstream names, fingerprints and public key lines stay as they are. A
+/// name that is neither an upstream nor a comment is left for the configuration check,
+/// which reports it as an unknown upstream.
+fn resolve_keys(
+    ctx: &Context,
+    list: &str,
+    lookup: &mut dyn FnMut() -> Result<Vec<KeyInfo>, String>,
+) -> anyhow::Result<String> {
+    let list = list.trim();
+    if matches!(list, "all" | "none" | "") {
+        return Ok(list.to_owned());
+    }
+    let upstreams: Vec<String> = load_config(ctx)
+        .ok()
+        .and_then(|config| config.agent)
+        .map(|agent| agent.upstreams.into_iter().map(|upstream| upstream.name).collect())
+        .unwrap_or_default();
+    let mut resolved = Vec::new();
+    for entry in list.split(',').map(str::trim) {
+        let is_path = entry.starts_with('/') || entry.starts_with("~/") || entry.starts_with("./");
+        if is_path || entry.ends_with(".pub") {
+            resolved.push(public_key_file(ctx, entry)?);
+            continue;
+        }
+        let parsed = KeyEntry::parse(entry);
+        let name = match &parsed {
+            Ok(KeyEntry::Key(_)) => {
+                resolved.push(entry.to_owned());
+                continue;
+            }
+            Ok(KeyEntry::Upstream(name)) if upstreams.contains(name) => {
+                resolved.push(entry.to_owned());
+                continue;
+            }
+            Ok(KeyEntry::Upstream(name)) => Some(name),
+            Err(_) => None,
+        };
+        match (by_comment(entry, lookup), name) {
+            (Comment::Found(fingerprint), _) => resolved.push(fingerprint),
+            // Maybe a mistyped upstream: the configuration check names it.
+            (Comment::Missing(_), Some(name)) if is_word(name) => resolved.push(entry.to_owned()),
+            (Comment::Missing(reason) | Comment::Ambiguous(reason), _) => {
+                let parse = parsed.err().map_or_else(String::new, |error| format!("{error}; "));
+                bail!(
+                    "ssh.keys: {entry:?}: {parse}{reason}\n  expected upstream names, SHA256 \
+                     fingerprints, public key files (.pub) or the comment of a key in your agents \
+                     (credential-bridge-ctl server keys lists them)"
+                );
+            }
+        }
+    }
+    Ok(resolved.join(","))
+}
+
+/// Whether `text` could be an upstream name (`[A-Za-z0-9._-]+`).
+fn is_word(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The fingerprint of the public key (or certificate) in `path`: its first line that
+/// is neither empty nor a comment.
+fn public_key_file(ctx: &Context, path: &str) -> anyhow::Result<String> {
+    let file = ctx.paths.expand_home(std::path::Path::new(path));
+    let text =
+        std::fs::read_to_string(&file).with_context(|| format!("ssh.keys: reading {}", file.display()))?;
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .with_context(|| format!("ssh.keys: {} holds no public key", file.display()))?;
+    match KeyEntry::parse(line) {
+        Ok(entry @ KeyEntry::Key(_)) => Ok(entry.to_string()),
+        _ => bail!("ssh.keys: {} holds no public key line (ssh-ed25519 AAAA…)", file.display()),
+    }
+}
+
+/// What [`by_comment`] found.
+enum Comment {
+    /// The fingerprint of the one key with that comment.
+    Found(String),
+    /// Several keys have it; why.
+    Ambiguous(String),
+    /// No key has it, or the keys could not be listed; why.
+    Missing(String),
+}
+
+/// The one key whose comment is `comment` (the same key in several upstreams counts once).
+fn by_comment(comment: &str, lookup: &mut dyn FnMut() -> Result<Vec<KeyInfo>, String>) -> Comment {
+    let keys = match lookup() {
+        Ok(keys) => keys,
+        Err(error) => return Comment::Missing(format!("cannot look up key comments: {error}")),
+    };
+    let mut found: Vec<&str> = keys
+        .iter()
+        .filter(|key| key.comment == comment)
+        .filter_map(|key| key.fingerprint.split_whitespace().last())
+        .filter(|fingerprint| fingerprint.starts_with("SHA256:"))
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    match found.as_slice() {
+        [] => Comment::Missing("no key in your agents has this comment".to_owned()),
+        [one] => Comment::Found((*one).to_owned()),
+        several => Comment::Ambiguous(format!(
+            "{} keys have this comment: {}; give the fingerprint",
+            several.len(),
+            several.join(", ")
+        )),
+    }
 }
 
 /// `profile add NAME [KEY=VALUE…]`.
 fn profile_add(ctx: &Context, args: &ProfileAddArgs, report: &mut Report) -> anyhow::Result<()> {
-    let settings = settings(&args.settings)?;
+    let settings = settings(ctx, &args.name, &args.settings)?;
     let summary = format!("[profile.{}] added", args.name);
     apply(ctx, args.write.dry_run, report, &summary, |doc| {
         doc.add_profile(&args.name)?;
@@ -68,7 +266,7 @@ fn profile_add(ctx: &Context, args: &ProfileAddArgs, report: &mut Report) -> any
 /// `profile set NAME [KEY=VALUE…] [--unset KEY…]`. For `unregistered`, the effective
 /// profile is reported with the warnings of `check`.
 fn profile_set(ctx: &Context, args: &ProfileSetArgs, report: &mut Report) -> anyhow::Result<()> {
-    let settings = settings(&args.settings)?;
+    let settings = settings(ctx, &args.name, &args.settings)?;
     let unset: Vec<ProfileKey> = args
         .unset
         .iter()
@@ -155,11 +353,8 @@ fn keys_summary(profile: &Profile) -> String {
     match &profile.ssh {
         None => "none".to_owned(),
         Some(ssh) => match &ssh.keys {
-            KeySelection::All => format!("all, confirm {}", ssh.confirm.describe()),
-            KeySelection::Upstreams(names) if names.is_empty() => "none".to_owned(),
-            KeySelection::Upstreams(names) => {
-                format!("{}, confirm {}", names.join(","), ssh.confirm.describe())
-            }
+            KeySelection::List(entries) if entries.is_empty() => "none".to_owned(),
+            keys => format!("{}, confirm {}", keys.to_setting(), ssh.confirm.describe()),
         },
     }
 }
@@ -315,7 +510,10 @@ mod tests {
         let (_dir, ctx) = context();
         write_config(&ctx, TEXT);
         for (command, hint) in [
-            (set("build", &["ssh.confirm=8h", "ssh.keys=a b"], &[]), "not an upstream name"),
+            (set("build", &["ssh.confirm=8h", "ssh.keys=a b"], &[]), "not a public key line"),
+            (set("build", &["ssh.keys=MD5:12:34"], &[]), "only SHA256"),
+            (set("build", &["ssh.keys=~/missing.pub"], &[]), "missing.pub"),
+            (set("build", &["ssh.keys=me@laptop"], &[]), "cannot look up key comments"),
             (set("build", &["colour=blue"], &[]), "unknown profile key"),
             (set("build", &[], &["colour"]), "unknown profile key"),
             (set("build", &["signing=ssh"], &["signing"]), "both set and unset"),
@@ -329,6 +527,128 @@ mod tests {
             assert!(message.contains(hint), "{hint}: {message}");
         }
         assert_eq!(text(&ctx), TEXT);
+    }
+
+    fn fingerprint(seed: u8) -> String {
+        KeyEntry::parse(&test_key(seed)).unwrap().to_string()
+    }
+
+    #[test]
+    fn single_keys_from_fingerprints_lines_and_files() {
+        let (dir, ctx) = context();
+        write_config(&ctx, TEXT);
+        std::fs::write(dir.path().join("work.pub"), format!("# work\n{} me@work\n", test_key(2))).unwrap();
+        let (one, two) = (fingerprint(1), fingerprint(2));
+        run(&ctx, set("build", &[&format!("ssh.keys=fido,{one},~/work.pub,{one}")], &[])).unwrap();
+        assert!(
+            text(&ctx).contains(&format!("ssh = {{ keys = [\"fido\", \"{one}\", \"{two}\"] }}")),
+            "{}",
+            text(&ctx)
+        );
+        let config = load_config(&ctx).unwrap();
+        let profile = &config.profiles["build"];
+        assert_eq!(keys_summary(profile), format!("fido,{one},{two}, confirm never"));
+
+        // A public key line is written as its fingerprint.
+        run(&ctx, set("build", &[&format!("ssh.keys={} me@laptop", test_key(3))], &[])).unwrap();
+        assert!(
+            text(&ctx).contains(&format!("ssh = {{ keys = [\"{}\"] }}", fingerprint(3))),
+            "{}",
+            text(&ctx)
+        );
+    }
+
+    #[test]
+    fn single_keys_by_comment_from_the_daemon() {
+        let (_dir, ctx) = context();
+        write_config(&ctx, TEXT);
+        let info = |upstream: &str, seed: u8, comment: &str| KeyInfo {
+            upstream: upstream.into(),
+            fingerprint: format!("ssh-ed25519 {}", fingerprint(seed)),
+            comment: comment.into(),
+        };
+        let socket = super::super::daemon_config(&ctx, None).control_socket;
+        crate::commands::test_support::fake_daemon(
+            &socket,
+            Response::Keys(vec![
+                info("fido", 1, "me@laptop"),
+                info("op", 1, "me@laptop"),
+                info("op", 2, "github"),
+                info("op", 3, "twice"),
+                info("op", 4, "twice"),
+            ]),
+        );
+        // The same key in two upstreams is one key; a name that is a comment is the key.
+        run(&ctx, set("build", &["ssh.keys=fido,me@laptop,github"], &[])).unwrap();
+        assert!(
+            text(&ctx).contains(&format!(
+                "keys = [\"fido\", \"{}\", \"{}\"]",
+                fingerprint(1),
+                fingerprint(2)
+            )),
+            "{}",
+            text(&ctx)
+        );
+        for (value, hint) in [
+            ("ssh.keys=twice", "2 keys have this comment"),
+            ("ssh.keys=no one@here", "no key in your agents has this comment"),
+            ("ssh.keys=yubikey", "\"yubikey\" is not an [[agent.upstream]] name"),
+        ] {
+            let message = format!("{:#}", run(&ctx, set("build", &[value], &[])).unwrap_err());
+            assert!(message.contains(hint), "{value}: {message}");
+        }
+    }
+
+    #[test]
+    fn gpg_keys_are_resolved_into_keygrips() {
+        let all = gpg_keys::parse_colons(gpg_keys::tests::LISTING);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut list = |query: Option<&str>| -> anyhow::Result<Vec<gpg_keys::GpgKey>> {
+            asked.borrow_mut().push(query.map(str::to_owned));
+            Ok(match query {
+                None => all.clone(),
+                Some("andre@example.com") => vec![all[0].clone()],
+                Some(_) => Vec::new(),
+            })
+        };
+        let grip = |digit: char| digit.to_string().repeat(40);
+        let both = resolve_gpg_keys(
+            "andre@example.com, AAAA000000000000000000000000000000000001",
+            true,
+            false,
+            &mut list,
+        )
+        .unwrap();
+        assert_eq!(both, format!("{},{}", grip('1'), grip('3')), "each keygrip once");
+        assert_eq!(*asked.borrow(), [None, Some("andre@example.com".to_owned())]);
+        let error = format!("{:#}", resolve_gpg_keys("x@example.com", true, false, &mut list).unwrap_err());
+        assert!(error.starts_with("gpg.keys: gpg has no secret key"), "{error}");
+        // Without gpg a keygrip passes as it is.
+        let mut missing = |_: Option<&str>| -> anyhow::Result<Vec<gpg_keys::GpgKey>> {
+            anyhow::bail!("gpg is not installed")
+        };
+        assert_eq!(resolve_gpg_keys(&grip('9'), true, false, &mut missing).unwrap(), grip('9'));
+        let error =
+            format!("{:#}", resolve_gpg_keys("me@example.com", true, false, &mut missing).unwrap_err());
+        assert!(error.contains("gpg is not installed"), "{error}");
+    }
+
+    #[test]
+    fn gpg_operations_come_from_the_command_or_the_profile() {
+        let (_dir, ctx) = context();
+        write_config(&ctx, &format!("{TEXT}[gpg]\n[profile.signer]\ngpg = [\"sign\"]\n"));
+        assert_eq!(gpg_operations(&ctx, "signer", &[]), (true, false));
+        assert_eq!(gpg_operations(&ctx, "signer", &["gpg=decrypt".into()]), (false, true));
+        assert_eq!(gpg_operations(&ctx, "build", &[]), (false, false));
+        let grip = "1".repeat(40);
+        run(&ctx, set("signer", &[&format!("gpg.keys={grip}")], &[])).unwrap();
+        assert!(
+            text(&ctx).contains(&format!("gpg = {{ allow = [\"sign\"], keys = [\"{grip}\"] }}")),
+            "{}",
+            text(&ctx)
+        );
+        let config = load_config(&ctx).unwrap();
+        assert_eq!(config.profiles["signer"].gpg.keys.as_deref(), Some(&[grip][..]));
     }
 
     #[test]

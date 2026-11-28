@@ -18,6 +18,7 @@ pub mod edit;
 mod error;
 pub mod file;
 pub mod host_keys;
+mod key_entry;
 pub mod known_hosts;
 mod load;
 mod model;
@@ -27,6 +28,7 @@ pub mod secret_ref;
 mod validate;
 
 pub use error::{ConfigError, Problem};
+pub use key_entry::{KeyEntry, key_fingerprint};
 pub use load::daemon_settings;
 pub use model::{
     AgentConfig, Config, Confirm, DaemonConfig, GitRule, GpgConfig, Hops, KeepassxcConfig, KeySelection,

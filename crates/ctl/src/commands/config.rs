@@ -227,7 +227,11 @@ fn source_section(w: &mut Writer<'_>, source: &Source) {
             w.line(&path, "max_permissions", permissions(max_permissions));
         }
         SourceKind::Helper { helper } => w.line(&path, "helper", quoted(helper)),
-        SourceKind::GithubGh { .. } => {}
+        SourceKind::GithubGh { user, .. } => {
+            if let Some(user) = user {
+                w.line(&path, "user", quoted(user));
+            }
+        }
     }
     if source.kind.cached_by_bridge() {
         w.line(&path, "cache", source.cache.to_string());
@@ -255,7 +259,9 @@ fn profile_section(w: &mut Writer<'_>, config: &Config, profile: &Profile) {
         Some(ssh) => {
             let keys = match &ssh.keys {
                 KeySelection::All => quoted("all"),
-                KeySelection::Upstreams(names) => list(names),
+                KeySelection::List(entries) => {
+                    list(&entries.iter().map(ToString::to_string).collect::<Vec<_>>())
+                }
             };
             w.line(&path, "ssh.keys", keys);
             w.line(&path, "ssh.confirm", quoted(&ssh.confirm.describe()));
@@ -268,7 +274,13 @@ fn profile_section(w: &mut Writer<'_>, config: &Config, profile: &Profile) {
     if profile.gpg.decrypt {
         gpg.push("decrypt".to_owned());
     }
-    w.line(&path, "gpg", list(&gpg));
+    match &profile.gpg.keys {
+        None => w.line(&path, "gpg", list(&gpg)),
+        Some(keys) => {
+            w.line(&path, "gpg.allow", list(&gpg));
+            w.line(&path, "gpg.keys", list(keys));
+        }
+    }
     w.line(&path, "hops.ssh", profile.hops.ssh.to_string());
     w.line(&path, "hops.git", profile.hops.git.to_string());
     w.line(&path, "hops.gpg", profile.hops.gpg.to_string());
@@ -543,6 +555,31 @@ ssh = { keys = ["fido"] }
         assert!(marked(&format!("known_hosts_files = [\"{home}/.ssh/known_hosts\", ")), "{text}");
         assert!(plain(&format!("known_hosts_files = [\"{home}/.ssh/work\"]")), "{text}");
         // The output is a configuration that loads to the same thing.
+        let shown = Config::parse(&text, &ctx.paths).unwrap_or_else(|error| panic!("{error}\n{text}"));
+        assert_eq!(shown, load_config(&ctx).unwrap());
+    }
+
+    /// Single keys are shown as fingerprints (a public key line too), and the output
+    /// loads to the same configuration.
+    #[test]
+    fn show_single_keys_as_fingerprints() {
+        let (_dir, ctx) = context();
+        let fingerprint =
+            |seed: u8| credential_bridge_config::KeyEntry::parse(&test_key(seed)).unwrap().to_string();
+        write_config(
+            &ctx,
+            &format!(
+                "version = 2\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n\
+                 [profile.p]\nssh = {{ keys = [\"fido\", \"{}\", \"{} me@laptop\"] }}\n",
+                fingerprint(1),
+                test_key(2)
+            ),
+        );
+        let mut report = Report::default();
+        let _ = config(&ctx, &ConfigCommand::Show, &mut report).unwrap();
+        let text = report.text;
+        let expected = format!("ssh.keys = [\"fido\", \"{}\", \"{}\"]", fingerprint(1), fingerprint(2));
+        assert!(text.lines().any(|line| line == expected), "{text}");
         let shown = Config::parse(&text, &ctx.paths).unwrap_or_else(|error| panic!("{error}\n{text}"));
         assert_eq!(shown, load_config(&ctx).unwrap());
     }

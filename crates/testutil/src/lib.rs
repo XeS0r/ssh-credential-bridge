@@ -306,6 +306,32 @@ impl FakeAgent {
             key_blob: key.public_key().to_bytes().unwrap(),
             comment: format!("{name}-key").into_bytes(),
         };
+        FakeAgent::serve(socket, name, identity)
+    }
+
+    /// [`FakeAgent::spawn`] with a user certificate as its identity (as `ssh-add` loads
+    /// one next to a key), signed by a CA generated for the test. Returns the agent and
+    /// the certified public key.
+    pub fn spawn_certificate(socket: PathBuf, name: &str) -> (FakeAgent, ssh_key::PublicKey) {
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let ca = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let mut builder = ssh_key::certificate::Builder::new_with_random_nonce(
+            &mut OsRng,
+            key.public_key().key_data().clone(),
+            0,
+            1 << 40,
+        )
+        .unwrap();
+        builder.key_id(name).unwrap().all_principals_valid().unwrap();
+        let certificate = builder.sign(&ca).unwrap();
+        let identity = Identity {
+            key_blob: certificate.to_bytes().unwrap(),
+            comment: format!("{name}-cert").into_bytes(),
+        };
+        (FakeAgent::serve(socket, name, identity), key.public_key().clone())
+    }
+
+    fn serve(socket: PathBuf, name: &str, identity: Identity) -> FakeAgent {
         let agent = FakeAgent {
             socket: socket.clone(),
             key: identity,

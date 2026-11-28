@@ -22,8 +22,10 @@ mod change;
 mod check;
 mod config;
 mod daemon;
+mod gh_accounts;
 mod github_app;
 mod gpg;
+mod gpg_keys;
 mod init;
 mod log;
 mod probe;
@@ -277,6 +279,19 @@ pub(crate) mod test_support {
     /// A daemon on `socket` that answers every control request with `answer`, one
     /// request per connection, until the test ends.
     pub(crate) fn fake_daemon(socket: &Path, answer: credential_bridge_proto::ipc::control::Response) {
+        answering_daemon(socket, move |_| answer.clone());
+    }
+
+    /// A daemon on `socket` that answers each control request with `answer(request)`,
+    /// one request per connection, until the test ends.
+    pub(crate) fn answering_daemon(
+        socket: &Path,
+        answer: impl Fn(
+            &credential_bridge_proto::ipc::control::Request,
+        ) -> credential_bridge_proto::ipc::control::Response
+        + Send
+        + 'static,
+    ) {
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
         std::thread::spawn(move || {
@@ -284,8 +299,8 @@ pub(crate) mod test_support {
                 let Ok(mut stream) = stream else { return };
                 let request: Option<credential_bridge_proto::ipc::control::Request> =
                     credential_bridge_proto::ipc::read_frame(&mut stream).unwrap_or_default();
-                if request.is_some() {
-                    let _ = credential_bridge_proto::ipc::write_frame(&mut stream, &answer);
+                if let Some(request) = request {
+                    let _ = credential_bridge_proto::ipc::write_frame(&mut stream, &answer(&request));
                 }
             }
         });

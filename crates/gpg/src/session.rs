@@ -3,9 +3,12 @@
 
 use crate::GpgError;
 use crate::GpgPolicy;
-use crate::assuan::{ClientLine, ERR_FORBIDDEN, err_line, ok_line, parse_client_line};
-use crate::filter::{Verdict, check_command};
+use crate::assuan::{
+    ClientLine, ERR_FORBIDDEN, ERR_NO_SECRET_KEY, NO_SECRET_KEY_TEXT, err_line, ok_line, parse_client_line,
+};
+use crate::filter::{DenyReason, Verdict, check_command};
 use crate::framing::{Turn, TurnEnd};
+use crate::keys::{ListAnswer, filter_list, listed, parse_keygrip, wants_list, words};
 
 /// Where the tunnel is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +50,19 @@ pub fn command_verb(unit: &[u8]) -> Option<String> {
     }
 }
 
+/// What a key list makes of an allowed command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyRule {
+    /// Forward it as it is.
+    Forward,
+    /// Forward this line instead (`HAVEKEY` with only the listed keys).
+    Rewrite(Vec<u8>),
+    /// Answer as gpg-agent does for a key it does not hold.
+    NoSecretKey,
+    /// Deny it ([`DenyReason::KeyNotPermitted`]).
+    Deny,
+}
+
 /// One tunnel's filter state.
 #[derive(Debug, Clone)]
 pub struct FilterSession {
@@ -56,12 +72,30 @@ pub struct FilterSession {
     state: SessionState,
     /// Whether the forwarded command is `BYE`, so its `OK` closes the tunnel.
     bye_pending: bool,
+    /// With `keys`: the listed key gpg-agent accepted with `SIGKEY`/`SETKEY`; `PKSIGN`
+    /// and `PKDECRYPT` need one.
+    selected: Option<String>,
+    /// The key selection the forwarded command makes once gpg-agent answers `OK`
+    /// (`Some(None)`: `RESET` clears it).
+    selecting: Option<Option<String>>,
+    /// The list answer of the forwarded command to trim ([`FilterSession::filter_output`]).
+    list_answer: Option<ListAnswer>,
+    /// The list answer of the last turn, until [`FilterSession::filter_output`] takes it.
+    trim: Option<ListAnswer>,
 }
 
 impl FilterSession {
     /// A new tunnel in state [`SessionState::Greeting`].
     pub fn new(policy: GpgPolicy) -> Self {
-        Self { policy, state: SessionState::Greeting, bye_pending: false }
+        Self {
+            policy,
+            state: SessionState::Greeting,
+            bye_pending: false,
+            selected: None,
+            selecting: None,
+            list_answer: None,
+            trim: None,
+        }
     }
 
     /// Decides on a client unit.
@@ -87,18 +121,103 @@ impl FilterSession {
         let ClientLine::Command { verb, args } = parse_client_line(line)? else {
             return Err(GpgError::Protocol("expected a command"));
         };
+        let deny = |reason: DenyReason| {
+            let verb = verb.to_ascii_uppercase();
+            let text = format!("Forbidden <credential-bridge: {verb} {}>", reason.describe());
+            Ok(UnitAction::Deny(err_line(ERR_FORBIDDEN, &text)))
+        };
         match check_command(&self.policy, verb, args) {
             Verdict::Allow => {
+                let mut forward = zeroize::Zeroizing::new(unit.to_vec());
+                if let Some(keys) = self.policy.keys.clone() {
+                    match self.key_rule(&keys, verb, args) {
+                        KeyRule::Forward => {}
+                        KeyRule::Rewrite(line) => forward = zeroize::Zeroizing::new(line),
+                        KeyRule::NoSecretKey => {
+                            return Ok(UnitAction::Reply(err_line(ERR_NO_SECRET_KEY, NO_SECRET_KEY_TEXT)));
+                        }
+                        KeyRule::Deny => return deny(DenyReason::KeyNotPermitted),
+                    }
+                }
                 self.bye_pending = verb.eq_ignore_ascii_case("BYE");
                 self.state = SessionState::AwaitingTurn;
-                Ok(UnitAction::Forward(zeroize::Zeroizing::new(unit.to_vec())))
+                Ok(UnitAction::Forward(forward))
             }
             Verdict::AnswerOk => Ok(UnitAction::Reply(ok_line())),
-            Verdict::Deny(reason) => {
-                let verb = verb.to_ascii_uppercase();
-                let text = format!("Forbidden <credential-bridge: {verb} {}>", reason.describe());
-                Ok(UnitAction::Deny(err_line(ERR_FORBIDDEN, &text)))
+            Verdict::Deny(reason) => deny(reason),
+        }
+    }
+
+    /// What `keys` makes of an allowed command; remembers the key selection and list
+    /// answer it leads to.
+    fn key_rule(&mut self, keys: &[String], verb: &str, args: &[u8]) -> KeyRule {
+        let verb = verb.to_ascii_uppercase();
+        match verb.as_str() {
+            // One argument, the keygrip; anything else selects no listed key.
+            "SIGKEY" | "SETKEY" => {
+                let mut arguments = words(args);
+                match (arguments.next().and_then(parse_keygrip), arguments.next()) {
+                    (Some(keygrip), None) if listed(keys, &keygrip) => {
+                        self.selecting = Some(Some(keygrip));
+                        KeyRule::Forward
+                    }
+                    _ => {
+                        self.selected = None;
+                        KeyRule::Deny
+                    }
+                }
             }
+            "RESET" => {
+                self.selecting = Some(None);
+                KeyRule::Forward
+            }
+            "PKSIGN" | "PKDECRYPT" if self.selected.is_none() => KeyRule::Deny,
+            "HAVEKEY" if wants_list(args) => {
+                self.list_answer = Some(ListAnswer::Havekey);
+                KeyRule::Forward
+            }
+            // `HAVEKEY <keygrip>…`: OK if gpg-agent holds any of them; asked only for
+            // the listed ones.
+            "HAVEKEY" => {
+                let asked: Vec<String> = words(args).filter_map(parse_keygrip).collect();
+                let kept: Vec<&String> = asked.iter().filter(|keygrip| listed(keys, keygrip)).collect();
+                if kept.is_empty() {
+                    KeyRule::NoSecretKey
+                } else if kept.len() == words(args).count() {
+                    KeyRule::Forward
+                } else {
+                    let line = kept.iter().map(|keygrip| keygrip.as_str()).collect::<Vec<_>>().join(" ");
+                    KeyRule::Rewrite(format!("HAVEKEY {line}\n").into_bytes())
+                }
+            }
+            "KEYINFO" if wants_list(args) => {
+                self.list_answer = Some(ListAnswer::Keyinfo);
+                KeyRule::Forward
+            }
+            // The keygrip is the last word after the options.
+            "KEYINFO" => match words(args).filter(|word| !word.starts_with(b"--")).last() {
+                Some(word) if parse_keygrip(word).is_some_and(|keygrip| listed(keys, &keygrip)) => {
+                    KeyRule::Forward
+                }
+                Some(_) => KeyRule::NoSecretKey,
+                None => KeyRule::Forward,
+            },
+            _ => KeyRule::Forward,
+        }
+    }
+
+    /// The bytes of the last turn as the server may see them: with `keys`, a list answer
+    /// (`KEYINFO --list`, `HAVEKEY --list`) holds only the listed keys; everything else
+    /// is returned as it is.
+    ///
+    /// Errors: [`GpgError`] for a list answer that does not parse.
+    pub fn filter_output(
+        &mut self,
+        bytes: zeroize::Zeroizing<Vec<u8>>,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, GpgError> {
+        match (self.trim.take(), &self.policy.keys) {
+            (Some(answer), Some(keys)) => filter_list(&bytes, answer, keys),
+            _ => Ok(bytes),
         }
     }
 
@@ -133,13 +252,23 @@ impl FilterSession {
             }
             (SessionState::AwaitingTurn, TurnEnd::Inquire) => SessionState::Inquiring,
             (SessionState::AwaitingTurn, TurnEnd::Ok) if self.bye_pending => SessionState::Closed,
-            (SessionState::AwaitingTurn, TurnEnd::Ok | TurnEnd::Err) => SessionState::Idle,
+            (SessionState::AwaitingTurn, TurnEnd::Ok) => {
+                if let Some(selection) = self.selecting.take() {
+                    self.selected = selection;
+                }
+                self.trim = self.list_answer.take();
+                SessionState::Idle
+            }
+            (SessionState::AwaitingTurn, TurnEnd::Err) => SessionState::Idle,
             _ => {
                 self.state = SessionState::Closed;
                 return Err(GpgError::Protocol("server turn without a pending command"));
             }
         };
         self.bye_pending = false;
+        // A command that failed or asks back selects nothing and lists nothing.
+        self.selecting = None;
+        self.list_answer = None;
         Ok(())
     }
 
@@ -149,8 +278,8 @@ impl FilterSession {
     }
 
     /// The policy in force.
-    pub fn policy(&self) -> GpgPolicy {
-        self.policy
+    pub fn policy(&self) -> &GpgPolicy {
+        &self.policy
     }
 }
 
@@ -172,7 +301,7 @@ mod tests {
         session
     }
 
-    const SIGN: GpgPolicy = GpgPolicy { sign: true, decrypt: false };
+    const SIGN: GpgPolicy = GpgPolicy { sign: true, decrypt: false, keys: None };
 
     #[test]
     fn forwards_allowed_commands() {
@@ -185,7 +314,7 @@ mod tests {
         assert!(matches!(session.client_unit(b"NOP\n"), Err(GpgError::Protocol(_))));
         session.server_turn(&turn(b"OK\n")).unwrap();
         assert_eq!(session.state(), SessionState::Idle);
-        assert_eq!(session.policy(), SIGN);
+        assert_eq!(*session.policy(), SIGN);
     }
 
     #[test]
@@ -218,7 +347,7 @@ mod tests {
 
     #[test]
     fn inquiry_round_trip() {
-        let mut session = open(GpgPolicy { sign: true, decrypt: true });
+        let mut session = open(GpgPolicy { sign: true, decrypt: true, keys: None });
         session.client_unit(b"PKDECRYPT\n").unwrap();
         session.server_turn(&turn(b"S INQUIRE_MAXLEN 4096\nINQUIRE CIPHERTEXT\n")).unwrap();
         assert_eq!(session.state(), SessionState::Inquiring);
@@ -236,6 +365,108 @@ mod tests {
         assert_eq!(session.client_unit(b"CAN\n").unwrap(), UnitAction::Forward(b"CAN\n".to_vec().into()));
         session.server_turn(&turn(b"ERR 99 Canceled\n")).unwrap();
         assert_eq!(session.state(), SessionState::Idle);
+    }
+
+    const A: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+    const B: &str = "89ABCDEF0123456789ABCDEF0123456789ABCDEF";
+
+    fn only_a() -> FilterSession {
+        open(GpgPolicy { sign: true, decrypt: true, keys: Some(vec![A.to_owned()]) })
+    }
+
+    fn forwards(session: &mut FilterSession, unit: &str, answer: &str) {
+        assert_eq!(
+            session.client_unit(unit.as_bytes()).unwrap(),
+            UnitAction::Forward(unit.as_bytes().to_vec().into()),
+            "{unit}"
+        );
+        session.server_turn(&turn(answer.as_bytes())).unwrap();
+    }
+
+    fn denied(session: &mut FilterSession, unit: &str) -> String {
+        match session.client_unit(unit.as_bytes()).unwrap() {
+            UnitAction::Deny(reply) => String::from_utf8(reply).unwrap(),
+            other => panic!("{unit}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn signs_and_decrypts_only_with_listed_keys() {
+        let mut session = only_a();
+        // No key selected yet: nothing to sign with.
+        assert!(denied(&mut session, "PKSIGN\n").contains("PKSIGN key not allowed by the profile"));
+        assert!(denied(&mut session, &format!("SIGKEY {B}\n")).contains("SIGKEY key not allowed"));
+        assert!(denied(&mut session, "SETKEY nonsense\n").contains("SETKEY key not allowed"));
+        assert!(denied(&mut session, &format!("SIGKEY {A} {B}\n")).contains("key not allowed"));
+        // gpg-agent refuses the key: still nothing selected.
+        forwards(&mut session, &format!("SIGKEY {}\n", A.to_ascii_lowercase()), "ERR 1 bad\n");
+        denied(&mut session, "PKSIGN\n");
+        forwards(&mut session, &format!("SIGKEY {A}\n"), "OK\n");
+        forwards(&mut session, "PKSIGN\n", "D (sig)\nOK\n");
+        forwards(&mut session, &format!("setkey {A}\n"), "OK\n");
+        forwards(&mut session, "PKDECRYPT\n", "INQUIRE CIPHERTEXT\n");
+        session.client_unit(b"D x\nEND\n").unwrap();
+        session.server_turn(&turn(b"D (5:value)\nOK\n")).unwrap();
+        // An unlisted key unselects; so does RESET.
+        denied(&mut session, &format!("SIGKEY {B}\n"));
+        denied(&mut session, "PKSIGN\n");
+        forwards(&mut session, &format!("SIGKEY {A}\n"), "OK\n");
+        forwards(&mut session, "RESET\n", "OK\n");
+        denied(&mut session, "PKDECRYPT\n");
+        // Without a key list every key may be used.
+        let mut all = open(GpgPolicy { sign: true, decrypt: false, keys: None });
+        forwards(&mut all, &format!("SIGKEY {B}\n"), "OK\n");
+        forwards(&mut all, "PKSIGN\n", "OK\n");
+        forwards(&mut all, "PKSIGN\n", "OK\n");
+    }
+
+    #[test]
+    fn other_keys_look_missing() {
+        let mut session = only_a();
+        let missing = UnitAction::Reply(b"ERR 67108881 No secret key <GPG Agent>\n".to_vec());
+        assert_eq!(session.client_unit(format!("HAVEKEY {B}\n").as_bytes()).unwrap(), missing);
+        assert_eq!(session.client_unit(format!("KEYINFO {B}\n").as_bytes()).unwrap(), missing);
+        assert_eq!(session.client_unit(format!("KEYINFO --data {B}\n").as_bytes()).unwrap(), missing);
+        assert_eq!(session.client_unit(b"KEYINFO junk\n").unwrap(), missing);
+        assert_eq!(session.state(), SessionState::Idle);
+        forwards(&mut session, &format!("HAVEKEY {A}\n"), "OK\n");
+        forwards(
+            &mut session,
+            &format!("KEYINFO --ssh-fpr {A}\n"),
+            &format!("S KEYINFO {A} D - - - P - - -\nOK\n"),
+        );
+        // Several keys: asked only for the listed one.
+        assert_eq!(
+            session.client_unit(format!("HAVEKEY {B} {A}\n").as_bytes()).unwrap(),
+            UnitAction::Forward(format!("HAVEKEY {A}\n").into_bytes().into())
+        );
+        session.server_turn(&turn(b"OK\n")).unwrap();
+    }
+
+    #[test]
+    fn lists_hold_only_listed_keys() {
+        let mut session = only_a();
+        forwards(
+            &mut session,
+            "KEYINFO --list\n",
+            &format!("S KEYINFO {A} D - - - P - - -\nS KEYINFO {B} D - - - P - - -\nOK\n"),
+        );
+        let answer = format!("S KEYINFO {A} D - - - P - - -\nS KEYINFO {B} D - - - P - - -\nOK\n");
+        let out = session.filter_output(answer.into_bytes().into()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out), format!("S KEYINFO {A} D - - - P - - -\nOK\n"));
+        // Only the turn of the list command is trimmed.
+        let other = format!("S KEYINFO {B} x\nOK\n");
+        assert_eq!(*session.filter_output(other.clone().into_bytes().into()).unwrap(), other.into_bytes());
+        // A failed list command trims nothing later.
+        forwards(&mut session, "HAVEKEY --list=1000\n", "ERR 1 no\n");
+        forwards(&mut session, "NOP\n", "OK\n");
+        let text = format!("S KEYINFO {B} x\nOK\n");
+        assert_eq!(*session.filter_output(text.clone().into_bytes().into()).unwrap(), text.into_bytes());
+        // Without a key list nothing is trimmed.
+        let mut all = open(GpgPolicy { sign: true, decrypt: false, keys: None });
+        forwards(&mut all, "KEYINFO --list\n", "OK\n");
+        let text = format!("S KEYINFO {B} x\nOK\n");
+        assert_eq!(*all.filter_output(text.clone().into_bytes().into()).unwrap(), text.into_bytes());
     }
 
     #[test]

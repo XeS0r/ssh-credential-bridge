@@ -4,7 +4,8 @@
 #           runs credential-bridged as a systemd user service in front of two OpenSSH
 #           agents: `main` (ed25519 keys, SSH_ASKPASS for `ssh-add -c`) and `sk`
 #           (an ed25519-sk key through the sk-dummy provider), and keeps one token in
-#           a KeePassXC database read with keepassxc-cli. dave is a second person
+#           a KeePassXC database read with keepassxc-cli; a gpg-agent with two keys,
+#           of which hop may use one, and a stand-in gh with two accounts. dave is a second person
 #           with a plain ssh-agent and no bridge. `ssh-nobind` is an ssh client that
 #           sends no session-bind and calls itself OpenSSH 8.8, as OpenSSH before 8.9.
 #   remote  bob@remote, the account alice and dave share; set up by `ctl server add`,
@@ -37,9 +38,26 @@ let
     [ ! -e /tmp/askpass-deny ]
   '';
 
+  # gh with two accounts on forge: `private` (active) and `work`. Only `work` has the
+  # forge token; the active account would hand out a wrong one.
+  fakeGh = pkgs.writeShellScriptBin "gh" ''
+    case "$*" in
+      "auth status --no-refresh --json hosts --hostname=forge")
+        echo '{"hosts":{"forge":[{"state":"success","active":true,"host":"forge","login":"private"},{"state":"success","active":false,"host":"forge","login":"work"}]}}' ;;
+      "auth token --hostname=forge --user=work") echo ${token} ;;
+      "auth token --hostname=forge --user=private") echo wrong-private-token ;;
+      "auth token "*) echo "no oauth token found" >&2; exit 1 ;;
+      "auth git-credential get") cat > /dev/null; printf 'username=private\npassword=wrong-private-token\n' ;;
+      *) exit 1 ;;
+    esac
+  '';
+
   server = {
     services.openssh.enable = true;
-    environment.systemPackages = [ pkgs.git ];
+    environment.systemPackages = [
+      pkgs.git
+      pkgs.gnupg
+    ];
     security.pki.certificateFiles = [ "${tls}/cert.pem" ];
     users.users.bob.isNormalUser = true;
   };
@@ -51,7 +69,9 @@ pkgs.testers.runNixOSTest {
     environment.systemPackages = [
       package
       pkgs.git
+      pkgs.gnupg
       pkgs.keepassxc
+      fakeGh
       sshNobind
     ];
     users.users.alice = {
@@ -331,6 +351,41 @@ pkgs.testers.runNixOSTest {
         # git over ssh or a further ssh needs signatures from the forwarded agent.
         on("remote", "ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes hop true")
 
+    with subtest("single keys in ssh.keys: by .pub file, comment and fingerprint"):
+        fingerprint = lambda name: alice(f"ssh-keygen -lf ~/keys/id_{name}.pub").split()[1]
+        config = lambda: alice("cat ~/.config/credential-bridge/config.toml")
+        # A .pub file: ctl writes its fingerprint; hop sees main from upstream main as well.
+        alice("credential-bridge-ctl profile set limited ssh.keys=sk,~/keys/id_main.pub")
+        expect(f'keys = ["sk", "{fingerprint("main")}"]', config())
+        listed = on("hop", "ssh-add -l")
+        expect(" sk (", listed)
+        expect(" main (", listed)
+        refute(" confirm (", listed)
+        sign = (
+            f"echo {shlex.quote(keys['main'])} > /tmp/main.pub && echo hello > /tmp/msg"
+            " && rm -f /tmp/msg.sig && ssh-keygen -q -Y sign -f /tmp/main.pub -n file /tmp/msg && echo signed"
+        )
+        expect("signed", on("hop", sign))
+        # A comment, looked up through the daemon: only that key, not the rest of its agent.
+        alice("credential-bridge-ctl profile set limited ssh.keys=confirm")
+        expect(f'keys = ["{fingerprint("confirm")}"]', config())
+        listed = on("hop", "ssh-add -l")
+        expect(" confirm (", listed)
+        refute(" main (", listed)
+        refute(" sk (", listed)
+        expect(fingerprint("confirm"), alice("credential-bridge-ctl server keys hop"))
+        refute("signed", on("hop", sign))
+        # A fingerprint no agent holds is not shown, and check says so.
+        alice("ssh-keygen -q -t ed25519 -N ''' -C gone -f ~/keys/id_gone")
+        gone = fingerprint("gone")
+        alice(f"credential-bridge-ctl profile set limited ssh.keys=sk,{gone}")
+        expect(f"no agent holds {gone} now", alice_out("credential-bridge-ctl check"))
+        refute(" gone (", on("hop", "ssh-add -l"))
+        alice("rm ~/keys/id_gone ~/keys/id_gone.pub")
+        alice("credential-bridge-ctl profile set limited ssh.keys=sk")
+        expect('keys = ["sk"]', config())
+        refute(" main (", on("hop", "ssh-add -l"))
+
     with subtest("ed25519-sk signs through the forwarded agent"):
         sign = (
             f"echo {shlex.quote(keys['sk'])} > /tmp/sk.pub && echo hello > /tmp/msg"
@@ -364,6 +419,47 @@ pkgs.testers.runNixOSTest {
         expect("change", forge.succeed("git -c safe.directory='*' -C /srv/git/team/repo.git log --format=%s -1"))
         # The helper source runs in the vault worker.
         on("remote", "rm -rf /tmp/tools && git clone -q https://forge/tools/repo.git /tmp/tools && test -f /tmp/tools/README")
+
+    with subtest("gh: a source per account, whichever account is active"):
+        alice("credential-bridge-ctl source add github gh-work --host forge --user work")
+        alice("credential-bridge-ctl source add github gh-active --host forge")
+        alice("credential-bridge-ctl profile rule add work 'https://forge/gh-work/*' --source gh-work")
+        alice("credential-bridge-ctl profile rule add work 'https://forge/gh-active/*' --source gh-active")
+        out = on("remote", FILL.format("gh-work/repo.git"))
+        expect("username=work", out)
+        expect("password=${token}", out)
+        out = on("remote", FILL.format("gh-active/repo.git"))
+        expect("password=wrong-private-token", out)
+        out = alice_out("credential-bridge-ctl check")
+        expect("gh has 2 accounts on forge (private, work)", out)
+        expect("source set gh-active --user LOGIN", out)
+        expect("✓ source gh-work", out)
+        expect("gh account work on forge", alice("credential-bridge-ctl source test gh-work"))
+        alice("credential-bridge-ctl source set gh-active --user nobody")
+        expect("gh has no account nobody on forge", alice_out("credential-bridge-ctl check"))
+        refute("password=", on("remote", FILL.format("gh-active/repo.git")))
+        alice("credential-bridge-ctl profile rule remove work 'https://forge/gh-work/*'")
+        alice("credential-bridge-ctl profile rule remove work 'https://forge/gh-active/*'")
+        alice("credential-bridge-ctl source remove gh-work && credential-bridge-ctl source remove gh-active")
+
+    with subtest("gpg: hop signs with one key of the gpg-agent and sees no other"):
+        gen = "gpg --batch --pinentry-mode loopback --passphrase \"\" --quick-gen-key"
+        alice(f"{gen} 'Dev <dev@client>' default default never && {gen} 'Other <other@client>' default default never")
+        alice("gpgconf --launch gpg-agent")
+        alice("credential-bridge-ctl gpg set --socket /run/user/1000/gnupg/S.gpg-agent.extra")
+        # An e-mail address is written as the keygrip of the signing key.
+        alice("credential-bridge-ctl profile set limited gpg=sign gpg.keys=dev@client")
+        grips = alice("gpg --with-colons --with-keygrip -K dev@client | grep ^grp").split()
+        expect(grips[0].strip(":").split(":")[-1], alice("cat ~/.config/credential-bridge/config.toml"))
+        line = [l.strip() for l in alice("credential-bridge-ctl gpg setup hop").splitlines() if l.strip().startswith("agent-program")][0]
+        on("hop", f"mkdir -p -m 700 ~/.gnupg && echo {shlex.quote(line)} >> ~/.gnupg/gpg.conf && gpgconf --kill gpg-agent")
+        alice("gpg --export --armor | ssh hop gpg --batch --import")
+        listed = on("hop", "gpg -K")
+        expect("dev@client", listed)
+        refute("other@client", listed)
+        expect("BEGIN PGP SIGNATURE", on("hop", "echo hello | gpg --batch -u dev@client --clearsign"))
+        refute("BEGIN PGP SIGNATURE", on("hop", "echo hello | gpg --batch -u other@client --clearsign"))
+        refute("no agent holds", alice_out("credential-bridge-ctl check"))
 
     with subtest("no rule, no token; ctl server token never shows the token"):
         out = on("remote", FILL.format("other/repo.git"))

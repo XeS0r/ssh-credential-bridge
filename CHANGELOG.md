@@ -10,6 +10,27 @@ The release workflow publishes the section of the tagged version as the release 
 
 ## [Unreleased]
 
+### Added
+
+- `profile.*.ssh.keys` takes single keys besides upstream names: a SHA256 fingerprint
+  (`SHA256:…`) or a public key line, kept as its fingerprint, so a server can get
+  exactly one key whichever agent holds it. A certificate counts by the key inside it.
+  `ctl profile set … ssh.keys=` also takes a `.pub` file or the comment of a key in your
+  agents and writes its fingerprint; `ctl check` warns about fingerprints no agent
+  holds.
+- gh sources take `user`: the gh account whose tokens servers get, through
+  `gh auth token --user`, whichever account gh has active. One source per account lets
+  the rules give each server its own account. `ctl source add github … --user`,
+  `ctl source set NAME --user|--no-user`; `ctl init` proposes one source per gh account;
+  `ctl check` warns about a gh source without `user` while gh has several accounts for
+  its host, and fails for an account gh does not have.
+- `gpg = { allow = [...], keys = [...] }` limits gpg to single keys by keygrip: other
+  keys cannot be used, `HAVEKEY` and `KEYINFO` answer for them as for a missing key, and
+  the `--list` answers hold only the listed keys. `ctl profile set … gpg.keys=` also
+  takes fingerprints, key IDs and e-mail addresses and writes the keygrips of the
+  (sub)keys for the allowed operations; `ctl check` warns about keygrips no local secret
+  key has.
+
 ## [0.2.0] - 2026-11-23
 
 A rewrite: credential-bridge is a local ssh-agent proxy, and everything reaches the

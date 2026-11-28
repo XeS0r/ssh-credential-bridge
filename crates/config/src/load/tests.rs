@@ -72,7 +72,8 @@ token = "bw://gitlab-team/token"
 
 # ── Profiles: what a server may do ───────────────────────────────────
 [profile.build]
-ssh  = { keys = ["yubikey"] }              # only these upstreams are visible
+# every key of upstream yubikey, plus one single key (ssh-add -l shows it)
+ssh  = { keys = ["yubikey", "SHA256:mVPwvezndPv/ARoIadVY98vAC0g+P/5633yTC4d/wXE"] }
 gpg  = ["sign"]                            # sign yes, decrypt no
 hops = { ssh = true, git = false, gpg = false }
 
@@ -174,7 +175,7 @@ fn design_example_parses_completely() {
     );
 
     assert_eq!(config.sources.len(), 4);
-    assert_eq!(config.sources["github"].kind, SourceKind::GithubGh { host: "github.com".into() });
+    assert_eq!(config.sources["github"].kind, SourceKind::GithubGh { host: "github.com".into(), user: None });
     assert_eq!(
         config.sources["github-ci"].kind,
         SourceKind::GithubPat {
@@ -206,9 +207,15 @@ fn design_example_parses_completely() {
     assert_eq!(build.name, "build");
     assert_eq!(
         build.ssh,
-        Some(SshPolicy { keys: KeySelection::Upstreams(vec!["yubikey".into()]), confirm: Confirm::Never })
+        Some(SshPolicy {
+            keys: KeySelection::List(vec![
+                KeyEntry::Upstream("yubikey".into()),
+                KeyEntry::Key("SHA256:mVPwvezndPv/ARoIadVY98vAC0g+P/5633yTC4d/wXE".parse().unwrap()),
+            ]),
+            confirm: Confirm::Never
+        })
     );
-    assert_eq!(build.gpg, GpgPolicy { sign: true, decrypt: false });
+    assert_eq!(build.gpg, GpgPolicy { sign: true, decrypt: false, keys: None });
     assert_eq!(build.hops, Hops { ssh: true, git: false, gpg: false });
     assert_eq!(build.signing, None);
     assert_eq!(build.git.len(), 2);
@@ -303,7 +310,7 @@ source = "gh"
     let p = &config.profiles["p"];
     assert_eq!(p.ssh, None);
     assert!(!p.shows_upstream("anything"));
-    assert_eq!(p.gpg, GpgPolicy { sign: true, decrypt: true });
+    assert_eq!(p.gpg, GpgPolicy { sign: true, decrypt: true, keys: None });
     assert_eq!(p.hops, Hops { ssh: true, git: true, gpg: false });
     assert_eq!(p.git[0].per, TokenScope::Repo);
     assert_eq!(config.profile_for(None), Some(&Profile::unregistered()));
@@ -315,7 +322,7 @@ fn unregistered_profile_is_built_in() {
     assert_eq!(builtin.name, "unregistered");
     assert_eq!(
         builtin.ssh,
-        Some(SshPolicy { keys: KeySelection::Upstreams(Vec::new()), confirm: Confirm::Always })
+        Some(SshPolicy { keys: KeySelection::List(Vec::new()), confirm: Confirm::Always })
     );
     assert!(!builtin.shows_upstream("fido"), "not even public keys");
     assert_eq!(builtin.hops, Hops { ssh: false, git: false, gpg: false });
@@ -335,7 +342,7 @@ fn unregistered_profile_overrides_single_fields() {
     assert_eq!(
         unregistered.ssh,
         Some(SshPolicy {
-            keys: KeySelection::Upstreams(vec!["fido".into()]),
+            keys: KeySelection::List(vec![KeyEntry::Upstream("fido".into())]),
             confirm: Confirm::Remember(Duration::from_secs(8 * 3600))
         })
     );
@@ -1238,4 +1245,141 @@ fn daemon_settings_ignore_the_rest_of_the_file() {
     assert_eq!(daemon_settings(&file, &paths()), default, "missing file");
     std::fs::write(&file, &broken_elsewhere).unwrap();
     assert_eq!(daemon_settings(&file, &paths()), expected);
+}
+
+#[test]
+fn single_keys_by_fingerprint_or_public_key_line() {
+    let fingerprint = key(1).fingerprint(ssh_key::HashAlg::Sha256);
+    let config = parse(&format!(
+        r#"
+version = 2
+[agent]
+[[agent.upstream]]
+name = "fido"
+socket = "/run/fido.sock"
+[[agent.upstream]]
+name = "op"
+socket = "/run/op.sock"
+[profile.p]
+ssh = {{ keys = ["fido", "{fingerprint}", "{} me@laptop", "fido"] }}
+"#,
+        test_key(2)
+    ));
+    let p = &config.profiles["p"];
+    let keys = &p.ssh.as_ref().unwrap().keys;
+    let second = key(2).fingerprint(ssh_key::HashAlg::Sha256);
+    assert_eq!(
+        *keys,
+        KeySelection::List(vec![
+            KeyEntry::Upstream("fido".into()),
+            KeyEntry::Key(fingerprint),
+            KeyEntry::Key(second),
+        ]),
+        "a line is kept as its fingerprint, duplicates once"
+    );
+    assert_eq!(keys.upstreams().collect::<Vec<_>>(), ["fido"]);
+    assert_eq!(keys.fingerprints().count(), 2);
+    assert_eq!(keys.describe(), format!("keys of fido, key {fingerprint}, key {second}"));
+    assert_eq!(keys.to_setting(), format!("fido,{fingerprint},{second}"));
+    assert_eq!(KeySelection::All.describe(), "all keys");
+    assert_eq!(KeySelection::List(Vec::new()).describe(), "no keys");
+    assert_eq!(KeySelection::List(Vec::new()).to_setting(), "none");
+
+    let blob = |seed: u8| key(seed).to_bytes().unwrap();
+    assert!(p.shows_key("fido", &blob(9)), "every key of a listed upstream");
+    assert!(p.shows_key("op", &blob(1)), "a listed key from any upstream");
+    assert!(p.shows_key("op", &blob(2)));
+    assert!(!p.shows_key("op", &blob(3)), "other keys of an unlisted upstream");
+    assert!(!p.shows_key("op", &[1, 2, 3]), "a blob that does not parse");
+    assert!(!p.shows_upstream("op"));
+
+    // Only fingerprints: no upstream is shown whole.
+    let only = parse(&format!(
+        "version = 2\n[agent]\n[[agent.upstream]]\nname = \"op\"\nsocket = \"/run/op.sock\"\n\
+         [profile.p]\nssh = {{ keys = [\"{fingerprint}\"] }}\n"
+    ));
+    let p = &only.profiles["p"];
+    assert!(p.shows_key("op", &blob(1)));
+    assert!(!p.shows_key("op", &blob(2)));
+    // Without ssh, and with "all".
+    assert!(!Profile::unregistered().shows_key("op", &blob(1)));
+}
+
+#[test]
+fn single_key_problems() {
+    let p = problems(
+        r#"
+version = 2
+[agent]
+[[agent.upstream]]
+name = "a"
+socket = "/run/a.sock"
+[profile.p]
+ssh = { keys = ["a", "MD5:12:34:56", "SHA256:AAAA", "ssh-ed25519 broken"] }
+"#,
+    );
+    assert_problem(&p, "profile.p.ssh.keys", "only SHA256");
+    assert_problem(&p, "profile.p.ssh.keys", "not a valid SHA256 fingerprint");
+    assert_problem(&p, "profile.p.ssh.keys", "not a public key line");
+    assert_eq!(p.len(), 3, "{p:#?}");
+}
+
+#[test]
+fn gh_sources_take_an_account() {
+    let config = parse(
+        "version = 2\n[source.work]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\n\
+         [source.active]\ntype = \"github\"\nauth = \"gh\"\n",
+    );
+    assert_eq!(
+        config.sources["work"].kind,
+        SourceKind::GithubGh { host: "github.com".into(), user: Some("andre-work".into()) }
+    );
+    assert_eq!(config.sources["active"].kind, SourceKind::GithubGh { host: "github.com".into(), user: None });
+
+    let p = problems(
+        "version = 2\n[source.bad]\ntype = \"github\"\nauth = \"gh\"\nuser = \"-x\"\n\
+         [source.pat]\ntype = \"github\"\nauth = \"pat\"\ntoken = \"op://a/b/c\"\nuser = \"andre\"\n",
+    );
+    assert_problem(&p, "source.bad.user", "not a GitHub login");
+    assert_problem(&p, "source.pat.user", "user is not used with type = \"github\", auth = \"pat\"");
+    for login in ["a", "andre-work", "aw_corp", "A1-b2"] {
+        assert!(valid_github_login(login), "{login}");
+    }
+    for login in ["", "-a", "a-", "a--b", "a b", "a/b", &"x".repeat(40)] {
+        assert!(!valid_github_login(login), "{login}");
+    }
+}
+
+#[test]
+fn gpg_keys_by_keygrip() {
+    const A: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+    let config = parse(&format!(
+        "version = 2\n[gpg]\n[profile.p]\ngpg = {{ allow = [\"sign\"], keys = [\"{}\", \"{A}\"] }}\n\
+         [profile.q]\ngpg = [\"decrypt\"]\n",
+        A.to_ascii_lowercase()
+    ));
+    assert_eq!(
+        config.profiles["p"].gpg,
+        GpgPolicy { sign: true, decrypt: false, keys: Some(vec![A.to_owned()]) }
+    );
+    assert_eq!(config.profiles["q"].gpg, GpgPolicy { sign: false, decrypt: true, keys: None });
+
+    let p = problems(&format!(
+        "version = 2\n[gpg]\n[profile.a]\ngpg = {{ keys = [\"{A}\"] }}\n\
+         [profile.b]\ngpg = {{ allow = [\"sign\"], keys = [\"ABCD\", \"me@example.com\"] }}\n\
+         [profile.c]\ngpg = {{ allow = [\"sign\"], keys = [] }}\n\
+         [profile.d]\ngpg = {{ allow = [\"encrypt\"] }}\n"
+    ));
+    assert_problem(&p, "profile.a.gpg.allow", "gpg needs allow");
+    assert_problem(&p, "profile.b.gpg.keys", "\"ABCD\" is not a keygrip");
+    assert_problem(&p, "profile.b.gpg.keys", "\"me@example.com\" is not a keygrip");
+    assert_problem(&p, "profile.c.gpg.keys", "keys = [] allows no key");
+    assert_problem(&p, "profile.d.gpg.allow", "unknown gpg operation \"encrypt\"");
+    let p = problems(
+        "version = 2\n[gpg]\n[profile.e]\ngpg = { allow = [\"sign\"], key = [] }\n\
+         [profile.f]\ngpg = \"sign\"\n[profile.g]\ngpg = [1]\n",
+    );
+    assert_problem(&p, "profile.e.gpg", "unknown field `key`");
+    assert_problem(&p, "profile.f.gpg", "gpg must be");
+    assert_problem(&p, "profile.g.gpg", "gpg must be a list");
 }

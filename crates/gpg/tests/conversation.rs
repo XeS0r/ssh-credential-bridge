@@ -113,7 +113,7 @@ SETHASH 8 9F86D081884C7D659A2FEAA0C55AD015\n\
 PKSIGN\n\
 END\n\
 BYE\n";
-    let (to_gpg, state) = run(GpgPolicy { sign: true, decrypt: false }, gpg, ours);
+    let (to_gpg, state) = run(GpgPolicy { sign: true, decrypt: false, keys: None }, gpg, ours);
     assert_eq!(state, SessionState::Closed);
     agent.join().unwrap();
     assert_eq!(
@@ -145,7 +145,7 @@ fn decrypt_with_ciphertext_inquiry() {
         ],
     );
     let gpg = b"SETKEY 0123\nPKDECRYPT\nD (7:enc-val(3:rsa(1:a3:%25%0A)))\nEND\n";
-    let (to_gpg, state) = run(GpgPolicy { sign: true, decrypt: true }, gpg, ours);
+    let (to_gpg, state) = run(GpgPolicy { sign: true, decrypt: true, keys: None }, gpg, ours);
     assert_eq!(state, SessionState::Idle);
     let to_gpg = String::from_utf8(to_gpg).unwrap();
     assert!(to_gpg.ends_with("INQUIRE CIPHERTEXT\nS PADDING 0\nD (5:value5:hello)\nOK\n"));
@@ -164,7 +164,7 @@ PRESET_PASSPHRASE ABC -1 41\n\
 GET_PASSPHRASE --data x\n\
 READKEY ABC\n\
 GETINFO version\n";
-    let (to_gpg, _) = run(GpgPolicy { sign: true, decrypt: false }, gpg, ours);
+    let (to_gpg, _) = run(GpgPolicy { sign: true, decrypt: false, keys: None }, gpg, ours);
     agent.join().unwrap();
     let to_gpg = String::from_utf8(to_gpg).unwrap();
     let lines: Vec<&str> = to_gpg.lines().collect();
@@ -181,7 +181,7 @@ GETINFO version\n";
 #[test]
 fn malicious_shim_units_are_rejected() {
     // The worker must not trust the shim's framing: units are re-checked.
-    let mut session = FilterSession::new(GpgPolicy { sign: true, decrypt: true });
+    let mut session = FilterSession::new(GpgPolicy { sign: true, decrypt: true, keys: None });
     session.server_turn(&Turn::parse(b"OK hi\n").unwrap()).unwrap();
     for unit in
         [b"NOP\nEXPORT_KEY x\n".as_slice(), b"D smuggled\nEND\n", b"PKSIGN", b"\xff\xfe\n", &[b'A'; 2000]]

@@ -212,9 +212,8 @@ pub(crate) fn server_label(
 
 /// The SSH fingerprint of a key blob (`SHA256:…`), or a placeholder.
 pub(crate) fn fingerprint(key_blob: &[u8]) -> String {
-    ssh_key::PublicKey::from_bytes(key_blob)
-        .map(|key| key.fingerprint(ssh_key::HashAlg::Sha256).to_string())
-        .unwrap_or_else(|_| "unknown key type".to_owned())
+    credential_bridge_config::key_fingerprint(key_blob)
+        .map_or_else(|| "unknown key type".to_owned(), |fingerprint| fingerprint.to_string())
 }
 
 impl Connection {
@@ -473,12 +472,12 @@ impl Connection {
         }
         let lists = self.upstreams.all_identities(self.tracker.replay()).await;
         let targets = self.upstreams.targets();
-        let visible = |index: usize| match ctx.role {
+        let visible = |index: usize, identity: &credential_bridge_proto::agent::Identity| match ctx.role {
             SocketRole::Local => true,
             SocketRole::Forward => ctx
                 .profile
                 .zip(targets.get(index))
-                .is_some_and(|(profile, target)| profile.shows_upstream(&target.name)),
+                .is_some_and(|(profile, target)| profile.shows_key(&target.name, &identity.key_blob)),
         };
         self.keys = KeyMap::merge(lists, visible);
         self.keys.identities()

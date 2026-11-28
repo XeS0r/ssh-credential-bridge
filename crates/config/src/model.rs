@@ -10,14 +10,15 @@ use std::time::Duration;
 use credential_bridge_proto::ipc::git::{Permissions, TokenScope};
 use credential_bridge_proto::ipc::gpg::GpgPolicy;
 
+use crate::key_entry::{KeyEntry, key_fingerprint};
 use crate::pattern::{GitTarget, UrlPattern};
 use crate::secret_ref::SecretRef;
 
 /// The whole configuration (`version = 2`).
 ///
 /// Invariants after loading: every `profile` named by a server exists in `profiles`;
-/// every `source` named by a rule exists; `agent.add_to` and every name in `ssh.keys`
-/// name an upstream; upstream, source, profile and server names are unique (map keys);
+/// every `source` named by a rule exists; `agent.add_to` and every upstream entry in
+/// `ssh.keys` name an upstream; upstream, source, profile and server names are unique (map keys);
 /// `unregistered` has no git rules, no gpg and no signing; see [`GitRule`] for rule
 /// invariants.
 #[derive(Debug, Clone, PartialEq)]
@@ -223,7 +224,7 @@ pub struct Source {
 ///
 /// | `type`    | `auth`  | Variant                    | Other keys                                        |
 /// | --------- | ------- | -------------------------- | ------------------------------------------------- |
-/// | `github`  | `gh`    | [`SourceKind::GithubGh`]   | `host`                                            |
+/// | `github`  | `gh`    | [`SourceKind::GithubGh`]   | `host`, `user`                                    |
 /// | `github`  | `pat`   | [`SourceKind::GithubPat`]  | `host`, `token`, `cache`                          |
 /// | `github`  | `app`   | [`SourceKind::GithubApp`]  | `host`, `api_url`, `app_id`, `private_key`, `max_permissions`, `cache` |
 /// | `gitlab`  | `token` | [`SourceKind::GitlabToken`]  | `host`, `token`, `cache`                        |
@@ -233,10 +234,14 @@ pub struct Source {
 /// `host` defaults to `github.com` for GitHub and is required for GitLab and Forgejo.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SourceKind {
-    /// `gh auth git-credential`, run by the vault worker.
+    /// A gh login, run by the vault worker: with `user` that account
+    /// (`gh auth token --hostname <host> --user <user>`), else the account active in gh
+    /// (`gh auth git-credential get`), which `gh auth switch` changes.
     GithubGh {
         /// GitHub host.
         host: String,
+        /// `user`: the gh account (GitHub login); validated.
+        user: Option<String>,
     },
     /// Fine-grained PAT from a vault.
     GithubPat {
@@ -285,7 +290,7 @@ impl SourceKind {
     /// any host.
     pub fn host(&self) -> Option<&str> {
         match self {
-            SourceKind::GithubGh { host }
+            SourceKind::GithubGh { host, .. }
             | SourceKind::GithubPat { host, .. }
             | SourceKind::GithubApp { host, .. }
             | SourceKind::GitlabToken { host, .. }
@@ -348,7 +353,7 @@ impl Profile {
     pub fn unregistered() -> Profile {
         Profile {
             name: crate::UNREGISTERED_PROFILE.to_owned(),
-            ssh: Some(SshPolicy { keys: KeySelection::Upstreams(Vec::new()), confirm: Confirm::Always }),
+            ssh: Some(SshPolicy { keys: KeySelection::List(Vec::new()), confirm: Confirm::Always }),
             gpg: GpgPolicy::default(),
             hops: Hops::NONE,
             signing: None,
@@ -361,23 +366,40 @@ impl Profile {
         self.git.iter().find(|rule| rule.url.matches(target))
     }
 
-    /// Whether this profile shows the keys of `upstream`.
-    /// Without `ssh` no upstream is shown.
+    /// Whether this profile shows every key of `upstream` (`keys = "all"`, or the
+    /// upstream is listed). Without `ssh` no upstream is shown.
     pub fn shows_upstream(&self, upstream: &str) -> bool {
         match &self.ssh {
             None => false,
             Some(SshPolicy { keys: KeySelection::All, .. }) => true,
-            Some(SshPolicy { keys: KeySelection::Upstreams(names), .. }) => {
-                names.iter().any(|name| name == upstream)
+            Some(SshPolicy { keys: KeySelection::List(entries), .. }) => {
+                entries.iter().any(|entry| matches!(entry, KeyEntry::Upstream(name) if name == upstream))
             }
         }
+    }
+
+    /// Whether this profile shows the key `key_blob` that `upstream` lists: its whole
+    /// upstream is shown ([`Profile::shows_upstream`]), or the list names the key's
+    /// SHA256 fingerprint (for a certificate: of the key inside it). A blob that does not
+    /// parse as a key or certificate matches no fingerprint.
+    pub fn shows_key(&self, upstream: &str, key_blob: &[u8]) -> bool {
+        if self.shows_upstream(upstream) {
+            return true;
+        }
+        let Some(SshPolicy { keys: KeySelection::List(entries), .. }) = &self.ssh else {
+            return false;
+        };
+        if !entries.iter().any(|entry| matches!(entry, KeyEntry::Key(_))) {
+            return false;
+        }
+        key_fingerprint(key_blob).is_some_and(|fingerprint| entries.contains(&KeyEntry::Key(fingerprint)))
     }
 }
 
 /// `ssh = { keys = …, confirm = … }`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshPolicy {
-    /// `keys`: `"all"` or a list of upstream names.
+    /// `keys`: `"all"`, or a list of upstream names and single keys.
     pub keys: KeySelection,
     /// `confirm`: whether signatures need the approval dialog. Absent: `"never"` in
     /// profiles of registered servers, `"always"` in `profile.unregistered`.
@@ -418,13 +440,70 @@ impl Confirm {
     }
 }
 
-/// Which upstreams' keys a profile shows.
+/// Which keys a profile shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySelection {
     /// `"all"`.
     All,
-    /// A list of upstream names (validated).
-    Upstreams(Vec<String>),
+    /// A list, in file order: upstream names (validated: each names an upstream) for
+    /// every key of that upstream, and single keys by fingerprint, whichever upstream
+    /// lists them. `[]`: no keys.
+    List(Vec<KeyEntry>),
+}
+
+impl KeySelection {
+    /// The upstream names in the list (none for `"all"`).
+    pub fn upstreams(&self) -> impl Iterator<Item = &str> {
+        let entries = match self {
+            KeySelection::All => &[][..],
+            KeySelection::List(entries) => entries.as_slice(),
+        };
+        entries.iter().filter_map(|entry| match entry {
+            KeyEntry::Upstream(name) => Some(name.as_str()),
+            KeyEntry::Key(_) => None,
+        })
+    }
+
+    /// The single keys in the list (none for `"all"`).
+    pub fn fingerprints(&self) -> impl Iterator<Item = &ssh_key::Fingerprint> {
+        let entries = match self {
+            KeySelection::All => &[][..],
+            KeySelection::List(entries) => entries.as_slice(),
+        };
+        entries.iter().filter_map(|entry| match entry {
+            KeyEntry::Key(fingerprint) => Some(fingerprint),
+            KeyEntry::Upstream(_) => None,
+        })
+    }
+
+    /// For messages: `all keys`, `no keys`, or e.g. `keys of fido, yubikey, key SHA256:…`.
+    pub fn describe(&self) -> String {
+        match self {
+            KeySelection::All => "all keys".to_owned(),
+            KeySelection::List(entries) if entries.is_empty() => "no keys".to_owned(),
+            KeySelection::List(_) => {
+                let mut parts = Vec::new();
+                let upstreams: Vec<&str> = self.upstreams().collect();
+                if !upstreams.is_empty() {
+                    parts.push(format!("keys of {}", upstreams.join(", ")));
+                }
+                parts.extend(self.fingerprints().map(|fingerprint| format!("key {fingerprint}")));
+                parts.join(", ")
+            }
+        }
+    }
+
+    /// The entries as written to the configuration: `all`, `none`, or e.g.
+    /// `fido,SHA256:…` (what `ctl profile set … ssh.keys=` takes).
+    pub fn to_setting(&self) -> String {
+        match self {
+            KeySelection::All => "all".to_owned(),
+            KeySelection::List(entries) if entries.is_empty() => "none".to_owned(),
+            KeySelection::List(entries) => {
+                entries.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+            }
+        }
+    }
 }
 
 /// `hops = { ssh, git, gpg }`: what hop requests may use.

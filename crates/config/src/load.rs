@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use crate::duration::parse_duration;
 use crate::error::{ConfigError, Problem};
+use crate::key_entry::KeyEntry;
 use crate::known_hosts;
 use crate::model::{
     AgentConfig, Config, Confirm, DaemonConfig, GitRule, GpgConfig, Hops, KeepassxcConfig, KeySelection,
@@ -37,6 +38,24 @@ const DEFAULT_GPG_SOCKET: &str = "agent-extra-socket";
 /// The name of the profile 0.2 development versions used for unknown servers; now
 /// rejected in favour of [`UNREGISTERED_PROFILE`].
 const REMOVED_DEFAULT_PROFILE: &str = "default";
+
+/// Whether `login` can be a GitHub login as gh names accounts: ASCII letters, digits
+/// and hyphens, not at either end and not two in a row, at most 39 characters. GitHub
+/// Enterprise logins may also hold `_` (from SAML/LDAP names), so it is allowed too.
+pub(crate) fn valid_github_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 39
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !login.starts_with('-')
+        && !login.ends_with('-')
+        && !login.contains("--")
+}
+
+/// The keygrip in `text`: 40 hex digits, returned upper case.
+pub(crate) fn parse_keygrip(text: &str) -> Option<String> {
+    let text = text.trim();
+    (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())).then(|| text.to_ascii_uppercase())
+}
 
 /// Default GitHub host.
 pub(crate) const GITHUB_HOST: &str = "github.com";
@@ -67,7 +86,8 @@ impl Config {
     /// semantic rules, collected into one [`ConfigError::Invalid`]:
     ///
     /// - names (upstream, source, profile, server) match `[A-Za-z0-9._-]+`;
-    /// - references resolve (`profile`, `source`, `add_to`, `ssh.keys`);
+    /// - references resolve (`profile`, `source`, `add_to`, upstream names in `ssh.keys`);
+    /// - single keys in `ssh.keys` are SHA256 fingerprints or public key lines;
     /// - URL patterns, secret references, host keys and durations parse;
     /// - `per = "owner"` only for `owner/*` patterns;
     /// - rule `permissions` only for App sources and within `max_permissions`;
@@ -265,6 +285,7 @@ struct RawSource {
     token: Option<String>,
     helper: Option<String>,
     cache: Option<bool>,
+    user: Option<String>,
 }
 
 impl RawSource {
@@ -279,6 +300,7 @@ impl RawSource {
             ("token", self.token.is_some()),
             ("helper", self.helper.is_some()),
             ("cache", self.cache.is_some()),
+            ("user", self.user.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, set)| set.then_some(key))
@@ -290,11 +312,21 @@ impl RawSource {
 #[serde(deny_unknown_fields)]
 struct RawProfile {
     ssh: Option<RawSsh>,
-    gpg: Option<Vec<String>>,
+    gpg: Option<toml::Value>,
     hops: Option<RawHops>,
     signing: Option<String>,
     #[serde(default)]
     git: Vec<RawRule>,
+}
+
+/// `gpg = { allow = ["sign"], keys = ["<keygrip>"] }`; the list form `gpg = ["sign"]`
+/// is read on its own (see `Loader::gpg`), so a mistake in either form gets a message
+/// of its own.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGpgTable {
+    allow: Option<Vec<String>>,
+    keys: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -469,7 +501,7 @@ impl Converter<'_> {
     fn source(&mut self, name: &str, raw: RawSource) -> Option<SourceKind> {
         let loc = format!("source.{name}");
         let (allowed, label): (&[&str], String) = match (raw.kind.as_str(), raw.auth.as_deref()) {
-            ("github", Some("gh")) => (&["host"], "type = \"github\", auth = \"gh\"".into()),
+            ("github", Some("gh")) => (&["host", "user"], "type = \"github\", auth = \"gh\"".into()),
             ("github", Some("pat")) => {
                 (&["host", "token", "cache"], "type = \"github\", auth = \"pat\"".into())
             }
@@ -535,7 +567,22 @@ impl Converter<'_> {
         };
         let host = raw.host.map(|h| h.to_ascii_lowercase());
         let kind = match (raw.kind.as_str(), raw.auth.as_deref()) {
-            ("github", Some("gh")) => Some(SourceKind::GithubGh { host: host.unwrap_or_else(github_host) }),
+            ("github", Some("gh")) => {
+                let user = raw.user.filter(|user| {
+                    let valid = valid_github_login(user);
+                    if !valid {
+                        self.problem(
+                            format!("{loc}.user"),
+                            format!(
+                                "{user:?} is not a GitHub login (letters, digits and single hyphens; \
+                                 gh auth status lists yours)"
+                            ),
+                        );
+                    }
+                    valid
+                });
+                Some(SourceKind::GithubGh { host: host.unwrap_or_else(github_host), user })
+            }
             ("github", Some("pat")) => {
                 let token = require(self, "token", raw.token);
                 let token = token.and_then(|t| self.secret_ref(format!("{loc}.token"), &t));
@@ -585,6 +632,80 @@ impl Converter<'_> {
         kind.filter(|_| ok)
     }
 
+    /// `gpg`: the operations, and with the table form the keygrips (upper case, each
+    /// once).
+    fn gpg(&mut self, loc: &str, raw: Option<toml::Value>) -> GpgPolicy {
+        let (allow, keys, at) = match raw {
+            None => (Vec::new(), None, format!("{loc}.gpg")),
+            Some(value @ toml::Value::Array(_)) => match value.try_into::<Vec<String>>() {
+                Ok(allow) => (allow, None, format!("{loc}.gpg")),
+                Err(_) => {
+                    self.problem(format!("{loc}.gpg"), "gpg must be a list of \"sign\" and \"decrypt\"");
+                    return GpgPolicy::default();
+                }
+            },
+            Some(value @ toml::Value::Table(_)) => {
+                let table: RawGpgTable = match value.try_into() {
+                    Ok(table) => table,
+                    Err(error) => {
+                        self.problem(format!("{loc}.gpg"), error.message().to_owned());
+                        return GpgPolicy::default();
+                    }
+                };
+                if table.allow.is_none() {
+                    self.problem(
+                        format!("{loc}.gpg.allow"),
+                        "gpg needs allow: [\"sign\"], [\"decrypt\"] or both",
+                    );
+                }
+                (table.allow.unwrap_or_default(), table.keys, format!("{loc}.gpg.allow"))
+            }
+            Some(_) => {
+                self.problem(
+                    format!("{loc}.gpg"),
+                    "gpg must be [\"sign\", \"decrypt\"] or { allow = [...], keys = [...] }",
+                );
+                return GpgPolicy::default();
+            }
+        };
+        let mut gpg = GpgPolicy::default();
+        for word in allow {
+            match word.as_str() {
+                "sign" => gpg.sign = true,
+                "decrypt" => gpg.decrypt = true,
+                other => self.problem(
+                    at.clone(),
+                    format!("unknown gpg operation {other:?}: expected \"sign\" or \"decrypt\""),
+                ),
+            }
+        }
+        if let Some(texts) = keys {
+            let mut keygrips: Vec<String> = Vec::new();
+            for text in texts {
+                match parse_keygrip(&text) {
+                    Some(keygrip) if !keygrips.contains(&keygrip) => keygrips.push(keygrip),
+                    Some(_) => {}
+                    None => self.problem(
+                        format!("{loc}.gpg.keys"),
+                        format!(
+                            "{text:?} is not a keygrip: 40 hex digits, as gpg -K --with-keygrip shows \
+                             (credential-bridge-ctl profile set … gpg.keys= also takes fingerprints, \
+                             key IDs and e-mail addresses)"
+                        ),
+                    ),
+                }
+            }
+            if keygrips.is_empty() {
+                self.problem(
+                    format!("{loc}.gpg.keys"),
+                    "keys = [] allows no key: leave keys out for every key, or allow nothing",
+                );
+            }
+            gpg.keys = Some(keygrips);
+        }
+        gpg
+    }
+
     /// The profile `name`; what `raw` leaves out comes from `defaults` (`ssh`, `hops`,
     /// and `confirm` for a written `ssh`, `"never"` without a default `ssh`).
     fn profile(&mut self, name: &str, raw: RawProfile, defaults: &Profile) -> Profile {
@@ -598,17 +719,31 @@ impl Converter<'_> {
                     Some(RawKeys::Word(word)) => {
                         self.problem(
                             format!("{loc}.ssh.keys"),
-                            format!("keys must be \"all\" or a list of upstream names, not {word:?}"),
+                            format!(
+                                "keys must be \"all\" or a list of upstream names and SHA256 \
+                                 fingerprints, not {word:?}"
+                            ),
                         );
-                        KeySelection::Upstreams(Vec::new())
+                        KeySelection::List(Vec::new())
                     }
-                    Some(RawKeys::List(names)) => KeySelection::Upstreams(names),
+                    Some(RawKeys::List(texts)) => {
+                        let mut entries: Vec<KeyEntry> = Vec::new();
+                        for text in texts {
+                            match KeyEntry::parse(&text) {
+                                Ok(entry) if !entries.contains(&entry) => entries.push(entry),
+                                Ok(_) => {}
+                                Err(message) => self.problem(format!("{loc}.ssh.keys"), message),
+                            }
+                        }
+                        KeySelection::List(entries)
+                    }
                     None => {
                         self.problem(
                             format!("{loc}.ssh.keys"),
-                            "ssh needs keys: \"all\", a list of upstream names, or [] for none",
+                            "ssh needs keys: \"all\", a list of upstream names and SHA256 \
+                             fingerprints, or [] for none",
                         );
-                        KeySelection::Upstreams(Vec::new())
+                        KeySelection::List(Vec::new())
                     }
                 };
                 let confirm = match ssh.confirm {
@@ -618,17 +753,7 @@ impl Converter<'_> {
                 Some(SshPolicy { keys, confirm })
             }
         };
-        let mut gpg = GpgPolicy::default();
-        for word in raw.gpg.unwrap_or_default() {
-            match word.as_str() {
-                "sign" => gpg.sign = true,
-                "decrypt" => gpg.decrypt = true,
-                other => self.problem(
-                    format!("{loc}.gpg"),
-                    format!("unknown gpg operation {other:?}: expected \"sign\" or \"decrypt\""),
-                ),
-            }
-        }
+        let gpg = self.gpg(&loc, raw.gpg);
         let defaults = defaults.hops;
         let hops = raw.hops.map_or(defaults, |h| Hops {
             ssh: h.ssh.unwrap_or(defaults.ssh),

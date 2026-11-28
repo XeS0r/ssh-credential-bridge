@@ -48,10 +48,13 @@ pub enum Request {
     },
     /// Report availability and unlock state of every vault kind.
     Status,
-    /// `gh auth git-credential get` for the target.
+    /// A gh token for the target: of account `user` (`gh auth token --user`), else of
+    /// the active account (`gh auth git-credential get`).
     GhCredential {
         /// The repository.
         target: TokenTarget,
+        /// The gh account (`[source.*] user`); `None` for the active one.
+        user: Option<String>,
         /// `get` or `erase`.
         action: CredentialAction,
     },

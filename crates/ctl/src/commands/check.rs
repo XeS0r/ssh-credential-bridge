@@ -11,9 +11,11 @@ use credential_bridge_config::{
     Config, ConfigError, Confirm, KeySelection, Server, ServerKeys, Signing, SocketSpec, SourceKind,
 };
 use credential_bridge_platform::socket::is_listening;
-use credential_bridge_proto::ipc::control::{DaemonStatus, Request, Response, UpstreamStatus};
+use credential_bridge_proto::ipc::control::{DaemonStatus, KeyInfo, Request, Response, UpstreamStatus};
 
 use super::change::{RESTART_HINT, moved_paths_line, moved_vault_line};
+use super::gh_accounts::GhAccount;
+use super::gpg_keys::GpgKey;
 use super::probe;
 use super::server::{expected_remote_version, setup_argv, signing_key, ssh_client_line};
 use super::vault::{Live, check_lines};
@@ -71,6 +73,7 @@ pub fn check_with(ctx: &Context, args: &CheckArgs, shell: &dyn RemoteShell, repo
     };
     report.push(unregistered_line(&config));
     check_upstreams(&config, status.as_ref(), report);
+    check_single_keys(ctx, &config, status.as_ref(), report);
     check_vaults(&config, status.as_ref(), report);
     check_gpg(&config, report);
     check_ssh_config(ctx, &config, shell, report);
@@ -216,11 +219,7 @@ pub(crate) fn unregistered_line(config: &Config) -> Line {
     let (keys, confirm) = match &profile.ssh {
         None => ("no keys".to_owned(), None),
         Some(ssh) => {
-            let keys = match &ssh.keys {
-                KeySelection::All => "all keys".to_owned(),
-                KeySelection::Upstreams(names) if names.is_empty() => "no keys".to_owned(),
-                KeySelection::Upstreams(names) => format!("keys of {}", names.join(", ")),
-            };
+            let keys = ssh.keys.describe();
             (keys, Some(ssh.confirm))
         }
     };
@@ -463,12 +462,66 @@ fn check_upstreams(config: &Config, status: Option<&DaemonStatus>, report: &mut 
     }
 }
 
+/// With the daemon running: a warning for every profile whose `ssh.keys` names a key
+/// (by fingerprint) that no upstream lists now. Such a key is simply not shown; a vault
+/// that is locked or an agent without the key loaded is the usual reason.
+fn check_single_keys(ctx: &Context, config: &Config, status: Option<&DaemonStatus>, report: &mut Report) {
+    let profiles = config.profiles.values().chain(std::iter::once(&config.unregistered));
+    let wanted = profiles
+        .filter_map(|profile| profile.ssh.as_ref())
+        .any(|ssh| ssh.keys.fingerprints().next().is_some());
+    if status.is_none() || config.agent.is_none() || !wanted {
+        return;
+    }
+    let keys =
+        connect(&daemon_config(ctx, Some(config)), CONTROL_TIMEOUT).and_then(|mut client| {
+            match client.request(&Request::Keys { server: None })? {
+                Response::Keys(keys) => Ok(keys),
+                _ => Err(ControlError::Unexpected),
+            }
+        });
+    // A locked proxy lists nothing; the daemon line already tells why.
+    if let Ok(keys) = keys {
+        for line in unlisted_key_lines(config, &keys) {
+            report.push(line);
+        }
+    }
+}
+
+/// One warning per profile with fingerprints in `ssh.keys` that none of `keys` (what
+/// `agent.sock` shows) has.
+fn unlisted_key_lines(config: &Config, keys: &[KeyInfo]) -> Vec<Line> {
+    let listed: Vec<&str> = keys.iter().filter_map(|key| key.fingerprint.split_whitespace().last()).collect();
+    let profiles = config.profiles.values().chain(std::iter::once(&config.unregistered));
+    profiles
+        .filter_map(|profile| {
+            let ssh = profile.ssh.as_ref()?;
+            let missing: Vec<String> = ssh
+                .keys
+                .fingerprints()
+                .map(ToString::to_string)
+                .filter(|fingerprint| !listed.contains(&fingerprint.as_str()))
+                .collect();
+            (!missing.is_empty()).then(|| {
+                Line::warn(
+                    format!("profile {}", profile.name),
+                    format!("ssh.keys: no agent holds {} now", missing.join(", ")),
+                )
+                .with_hint("credential-bridge-ctl server keys lists the keys of your agents")
+            })
+        })
+        .collect()
+}
+
 /// `gh` for `auth = "gh"` sources, then the vault lines of `vault list`.
 fn check_vaults(config: &Config, status: Option<&DaemonStatus>, report: &mut Report) {
     let gh = config.sources.values().any(|source| matches!(source.kind, SourceKind::GithubGh { .. }));
     if gh {
         if in_path("gh") {
             report.push(Line::ok("tool gh", "installed"));
+            for line in gh_source_lines(config, &super::gh_accounts::gh_accounts) {
+                report.push(line);
+            }
         } else {
             report.push(Line::fail("tool gh", "not installed (a source uses auth = \"gh\")"));
         }
@@ -477,6 +530,49 @@ fn check_vaults(config: &Config, status: Option<&DaemonStatus>, report: &mut Rep
     for line in check_lines(config, &live) {
         report.push(line);
     }
+}
+
+/// For gh sources, against the accounts gh has (`accounts(host)`, asked once per host):
+/// a source without `user` is a warning while gh has several accounts for its host (the
+/// active one wins, and `gh auth switch` changes it); a `user` gh does not have fails.
+/// Nothing is said where gh cannot list its accounts.
+fn gh_source_lines(config: &Config, accounts: &dyn Fn(&str) -> Option<Vec<GhAccount>>) -> Vec<Line> {
+    let mut known: std::collections::BTreeMap<&str, Option<Vec<GhAccount>>> =
+        std::collections::BTreeMap::new();
+    let mut lines = Vec::new();
+    for source in config.sources.values() {
+        let SourceKind::GithubGh { host, user } = &source.kind else { continue };
+        let Some(list) = known.entry(host.as_str()).or_insert_with(|| accounts(host)) else { continue };
+        let logins: Vec<&str> = list.iter().map(|account| account.login.as_str()).collect();
+        let label = format!("source {}", source.name);
+        match user {
+            None if list.len() > 1 => lines.push(
+                Line::warn(
+                    label,
+                    format!(
+                        "gh has {} accounts on {host} ({}): without user, servers get the active one \
+                         ({}), and gh auth switch changes it",
+                        list.len(),
+                        logins.join(", "),
+                        logins[0]
+                    ),
+                )
+                .with_hint(format!("credential-bridge-ctl source set {} --user LOGIN", source.name)),
+            ),
+            None => {}
+            Some(user) if logins.contains(&user.as_str()) => {
+                lines.push(Line::ok(label, format!("gh account {user} on {host}")));
+            }
+            Some(user) => lines.push(
+                Line::fail(
+                    label,
+                    format!("gh has no account {user} on {host} (it has {})", logins.join(", ")),
+                )
+                .with_hint(format!("gh auth login --hostname {host}")),
+            ),
+        }
+    }
+    lines
 }
 
 /// `gpgconf --list-dirs <name>`.
@@ -514,6 +610,47 @@ fn check_gpg(config: &Config, report: &mut Report) {
             report.push(Line::fail("gpg-agent", "gpgconf does not report the socket (is GnuPG installed?)"))
         }
     }
+    if config.profiles.values().any(|profile| profile.gpg.keys.is_some()) {
+        for line in gpg_key_lines(config, super::gpg_keys::secret_keys(None)) {
+            report.push(line);
+        }
+    }
+}
+
+/// A warning for every profile whose `gpg.keys` names a keygrip no local secret key has
+/// (`keys`, from gpg); a fingerprint written as a keygrip gets the command that turns it
+/// into keygrips.
+fn gpg_key_lines(config: &Config, keys: anyhow::Result<Vec<GpgKey>>) -> Vec<Line> {
+    let wanted = config.profiles.values().filter_map(|profile| Some((profile, profile.gpg.keys.as_ref()?)));
+    let keys = match keys {
+        Ok(keys) => keys,
+        Err(error) => {
+            return vec![Line::warn("gpg keys", format!("cannot check gpg.keys: {error:#}"))];
+        }
+    };
+    let mut lines = Vec::new();
+    for (profile, keygrips) in wanted {
+        let subkeys = || keys.iter().flat_map(|key| &key.keys);
+        let missing: Vec<&String> =
+            keygrips.iter().filter(|keygrip| !subkeys().any(|key| key.keygrip == **keygrip)).collect();
+        if missing.is_empty() {
+            continue;
+        }
+        let list: Vec<&str> = missing.iter().map(|keygrip| keygrip.as_str()).collect();
+        let line = Line::warn(
+            format!("profile {}", profile.name),
+            format!("gpg.keys: no secret key has keygrip {} (gpg -K --with-keygrip)", list.join(", ")),
+        );
+        let fingerprint = missing.iter().find(|keygrip| subkeys().any(|key| key.fingerprint == ***keygrip));
+        lines.push(match fingerprint {
+            Some(fingerprint) => line.with_hint(format!(
+                "{fingerprint} is a fingerprint: credential-bridge-ctl profile set {} gpg.keys={fingerprint} writes its keygrips",
+                profile.name
+            )),
+            None => line,
+        });
+    }
+    lines
 }
 
 fn check_ssh_config(ctx: &Context, config: &Config, shell: &dyn RemoteShell, report: &mut Report) {
@@ -665,6 +802,172 @@ profile = "build"
 "#,
             test_key(1)
         )
+    }
+
+    #[test]
+    fn fingerprints_no_agent_holds_are_warned_about() {
+        let (_dir, ctx) = context();
+        let fingerprint =
+            |seed: u8| credential_bridge_config::KeyEntry::parse(&test_key(seed)).unwrap().to_string();
+        let text = config_text().replace(
+            "[profile.build]\nssh = { keys = \"all\" }",
+            &format!(
+                "[profile.build]\nssh = {{ keys = [\"fido\", \"{}\", \"{}\"] }}\n\
+                 [profile.unregistered]\nssh = {{ keys = [\"{}\"] }}",
+                fingerprint(2),
+                fingerprint(3),
+                fingerprint(2)
+            ),
+        );
+        let config = Config::parse(&text, &ctx.paths).unwrap();
+        let keys = vec![KeyInfo {
+            upstream: "fido".into(),
+            fingerprint: format!("ssh-ed25519 {}", fingerprint(2)),
+            comment: String::new(),
+        }];
+        let lines = unlisted_key_lines(&config, &keys);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].status, Status::Warn);
+        assert_eq!(lines[0].label, "profile build");
+        assert_eq!(lines[0].detail, format!("ssh.keys: no agent holds {} now", fingerprint(3)));
+        assert_eq!(unlisted_key_lines(&config, &[]).len(), 2, "unregistered too");
+    }
+
+    /// With the daemon running, check asks it for the keys of `agent.sock` and warns about
+    /// fingerprints none of them has; a locked proxy (an error answer) gives no warning.
+    #[test]
+    fn check_asks_the_running_daemon_for_single_keys() {
+        let fingerprint =
+            |seed: u8| credential_bridge_config::KeyEntry::parse(&test_key(seed)).unwrap().to_string();
+        for locked in [false, true] {
+            let (_dir, ctx) = context();
+            let text = config_text().replace(
+                "[profile.build]\nssh = { keys = \"all\" }",
+                &format!(
+                    "[profile.build]\nssh = {{ keys = [\"{}\", \"{}\"] }}",
+                    fingerprint(2),
+                    fingerprint(3)
+                ),
+            );
+            write_config(&ctx, &text);
+            let config = Config::parse(&text, &ctx.paths).unwrap();
+            let status = DaemonStatus {
+                version: VERSION.into(),
+                pid: 1,
+                config: ctx.config_path.display().to_string(),
+                paths: credential_bridge_proto::ipc::control::DaemonPaths {
+                    socket: config.daemon.socket.display().to_string(),
+                    forward_socket: config.daemon.forward_socket.display().to_string(),
+                    control_socket: config.daemon.control_socket.display().to_string(),
+                    audit_log: config.daemon.audit_log.display().to_string(),
+                    keepassxc_database: None,
+                    keepassxc_key_file: None,
+                },
+                locked,
+                upstreams: vec![],
+                workers: vec![],
+                vaults: vec![],
+            };
+            let held = KeyInfo {
+                upstream: "fido".into(),
+                fingerprint: format!("ssh-ed25519 {}", fingerprint(2)),
+                comment: "me@laptop".into(),
+            };
+            crate::commands::test_support::answering_daemon(&config.daemon.control_socket, move |request| {
+                match request {
+                    Request::Status => Response::Status(status.clone()),
+                    Request::Keys { server: None } if !locked => Response::Keys(vec![held.clone()]),
+                    _ => Response::Error(credential_bridge_proto::ipc::WorkerError {
+                        kind: credential_bridge_proto::ipc::WorkerErrorKind::Locked,
+                        message: "the proxy is locked".into(),
+                    }),
+                }
+            });
+            let mut report = Report::default();
+            check_with(&ctx, &CheckArgs { servers: vec![], all: false }, &FakeShell::default(), &mut report);
+            let lines: Vec<&Line> =
+                report.lines.iter().filter(|line| line.label == "profile build").collect();
+            if locked {
+                assert!(lines.is_empty(), "{}", report.text);
+            } else {
+                assert_eq!(lines.len(), 1, "{}", report.text);
+                assert_eq!(lines[0].status, Status::Warn);
+                assert_eq!(lines[0].detail, format!("ssh.keys: no agent holds {} now", fingerprint(3)));
+            }
+        }
+    }
+
+    #[test]
+    fn gpg_keygrips_against_the_secret_keys() {
+        let (_dir, ctx) = context();
+        let fingerprint = "AAAA000000000000000000000000000000000001";
+        let text = format!(
+            "version = 2\n[gpg]\n\
+             [profile.good]\ngpg = {{ allow = [\"sign\"], keys = [\"{}\"] }}\n\
+             [profile.typo]\ngpg = {{ allow = [\"sign\"], keys = [\"{fingerprint}\", \"{}\"] }}\n\
+             [profile.all]\ngpg = [\"sign\"]\n",
+            "1".repeat(40),
+            "9".repeat(40)
+        );
+        let config = Config::parse(&text, &ctx.paths).unwrap();
+        let keys = || Ok(super::super::gpg_keys::parse_colons(super::super::gpg_keys::tests::LISTING));
+        let lines = gpg_key_lines(&config, keys());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].label, "profile typo");
+        assert_eq!(
+            lines[0].detail,
+            format!(
+                "gpg.keys: no secret key has keygrip {fingerprint}, {} (gpg -K --with-keygrip)",
+                "9".repeat(40)
+            )
+        );
+        assert!(
+            lines[0].hint.as_deref().unwrap().contains(&format!("profile set typo gpg.keys={fingerprint}"))
+        );
+        let lines = gpg_key_lines(&config, Err(anyhow::anyhow!("gpg is not installed")));
+        assert_eq!(lines[0].detail, "cannot check gpg.keys: gpg is not installed");
+    }
+
+    #[test]
+    fn gh_sources_against_the_accounts_of_gh() {
+        let (_dir, ctx) = context();
+        let text = "version = 2\n\
+            [source.active]\ntype = \"github\"\nauth = \"gh\"\n\
+            [source.work]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\n\
+            [source.gone]\ntype = \"github\"\nauth = \"gh\"\nuser = \"old\"\n\
+            [source.ghe]\ntype = \"github\"\nauth = \"gh\"\nhost = \"ghe.example\"\n";
+        let config = Config::parse(text, &ctx.paths).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let accounts = |host: &str| {
+            asked.borrow_mut().push(host.to_owned());
+            (host == "github.com").then(|| {
+                vec![
+                    GhAccount { login: "andre".into(), active: true },
+                    GhAccount { login: "andre-work".into(), active: false },
+                ]
+            })
+        };
+        let lines = gh_source_lines(&config, &accounts);
+        let found: Vec<(&str, Status)> =
+            lines.iter().map(|line| (line.label.as_str(), line.status)).collect();
+        assert_eq!(
+            found,
+            [("source active", Status::Warn), ("source gone", Status::Fail), ("source work", Status::Ok)]
+        );
+        assert!(
+            lines[0].detail.contains("2 accounts on github.com (andre, andre-work)"),
+            "{}",
+            lines[0].detail
+        );
+        assert!(lines[0].detail.contains("the active one (andre)"), "{}", lines[0].detail);
+        assert_eq!(lines[0].hint.as_deref(), Some("credential-bridge-ctl source set active --user LOGIN"));
+        assert_eq!(lines[1].detail, "gh has no account old on github.com (it has andre, andre-work)");
+        assert_eq!(*asked.borrow(), ["github.com", "ghe.example"], "once per host");
+        // One account: no warning without user.
+        let one = |_: &str| Some(vec![GhAccount { login: "andre".into(), active: true }]);
+        let config =
+            Config::parse("version = 2\n[source.a]\ntype = \"github\"\nauth = \"gh\"\n", &ctx.paths).unwrap();
+        assert!(gh_source_lines(&config, &one).is_empty());
     }
 
     fn statuses(report: &Report) -> Vec<(String, Status)> {

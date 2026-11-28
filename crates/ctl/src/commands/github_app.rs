@@ -434,6 +434,7 @@ mod tests {
             name: "my-org".into(),
             auth: GithubAuth::App,
             host: None,
+            user: None,
             token: None,
             create: true,
             app_id: None,

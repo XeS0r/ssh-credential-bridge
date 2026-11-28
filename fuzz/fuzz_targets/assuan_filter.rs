@@ -1,7 +1,8 @@
 //! The gpg tunnel as a server drives it: Assuan lines from the shim, the command filter,
 //! the shim's framer and the worker's filter session, with gpg-agent's turns mixed in.
 //!
-//! Input: the first byte selects the policy; the rest is split at `0xFF` into chunks
+//! Input: the first byte selects the policy (bit 2: a key list of two keygrips); the rest
+//! is split at `0xFF` into chunks
 //! that alternate between bytes from the server (client side of Assuan) and bytes from
 //! gpg-agent (server side).
 #![no_main]
@@ -15,7 +16,10 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let Some((&first, rest)) = data.split_first() else { return };
-    let policy = GpgPolicy { sign: first & 1 != 0, decrypt: first & 2 != 0 };
+    let keys = (first & 4 != 0).then(|| {
+        vec!["0123456789ABCDEF0123456789ABCDEF01234567".to_owned(), "FEDCBA9876543210FEDCBA9876543210FEDCBA98".to_owned()]
+    });
+    let policy = GpgPolicy { sign: first & 1 != 0, decrypt: first & 2 != 0, keys };
 
     // The parsers on their own, line by line.
     for line in rest.split(|&b| b == b'\n') {
@@ -31,7 +35,7 @@ fuzz_target!(|data: &[u8]| {
 
     // A whole tunnel: framer (shim) → session (worker) ← collector (gpg-agent).
     let mut framer = ClientFramer::new();
-    let mut session = FilterSession::new(policy);
+    let mut session = FilterSession::new(policy.clone());
     let mut collector = TurnCollector::new();
     for (index, chunk) in rest.split(|&b| b == 0xFF).enumerate() {
         if index % 2 == 1 {
@@ -40,7 +44,13 @@ fuzz_target!(|data: &[u8]| {
             if session.server_turn(&turn).is_err() {
                 return;
             }
-            framer.turn_ended(turn.end == TurnEnd::Inquire);
+            let end = turn.end;
+            // A trimmed list answer is still a valid turn with the same end.
+            if let Ok(bytes) = session.filter_output(turn.bytes) {
+                let trimmed = Turn::parse(&bytes).expect("a trimmed answer parses");
+                assert_eq!(trimmed.end, end);
+            }
+            framer.turn_ended(end == TurnEnd::Inquire);
             continue;
         }
         if framer.push(chunk).is_err() {
@@ -50,7 +60,9 @@ fuzz_target!(|data: &[u8]| {
             let before = session.state();
             match session.client_unit(&unit) {
                 Ok(UnitAction::Forward(forwarded)) => {
-                    assert_eq!(*forwarded, *unit, "units are forwarded unchanged");
+                    // Units are forwarded unchanged, but for HAVEKEY narrowed to listed keys.
+                    let havekey = forwarded.get(..8).is_some_and(|start| start.eq_ignore_ascii_case(b"HAVEKEY "));
+                    assert!(*forwarded == *unit || (policy.keys.is_some() && havekey), "units are forwarded unchanged");
                     // Only an allowed command or an inquiry answer reaches gpg-agent.
                     if before == SessionState::Idle {
                         let line = &forwarded[..forwarded.len() - 1];

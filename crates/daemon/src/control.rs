@@ -338,11 +338,12 @@ async fn keys(core: &Core, server: Option<&str>) -> Response {
     }
     let mut set = UpstreamSet::new(snapshot.upstreams.clone());
     let lists = set.all_identities(&Replay::default()).await;
-    let visible = |index: usize| match profile {
+    let visible = |index: usize, identity: &credential_bridge_proto::agent::Identity| match profile {
         None => true,
-        Some(profile) => {
-            snapshot.upstreams.get(index).is_some_and(|target| profile.shows_upstream(&target.name))
-        }
+        Some(profile) => snapshot
+            .upstreams
+            .get(index)
+            .is_some_and(|target| profile.shows_key(&target.name, &identity.key_blob)),
     };
     let map = crate::keymux::KeyMap::merge(lists, visible);
     let keys = map
@@ -358,9 +359,15 @@ async fn keys(core: &Core, server: Option<&str>) -> Response {
 }
 
 /// `ssh-ed25519 SHA256:…` for a key blob.
+/// A certificate shows its own type and the fingerprint of the key inside it, as
+/// `ssh-add -l` does and as `profile.*.ssh.keys` matches it.
 fn describe_key(key_blob: &[u8]) -> String {
-    match ssh_key::PublicKey::from_bytes(key_blob) {
-        Ok(key) => format!("{} {}", key.algorithm().as_str(), key.fingerprint(ssh_key::HashAlg::Sha256)),
+    let algorithm =
+        ssh_key::PublicKey::from_bytes(key_blob).map(|key| key.algorithm().as_str().to_owned()).or_else(
+            |_| ssh_key::Certificate::from_bytes(key_blob).map(|cert| cert.algorithm().to_certificate_type()),
+        );
+    match algorithm {
+        Ok(algorithm) => format!("{algorithm} {}", crate::connection::fingerprint(key_blob)),
         Err(_) => crate::connection::fingerprint(key_blob),
     }
 }
@@ -431,9 +438,13 @@ async fn source_test(core: &Core, name: &str) -> Response {
     };
     let mut checks = Vec::new();
     match &source.kind {
-        SourceKind::GithubGh { host } => {
+        SourceKind::GithubGh { host, user } => {
             let target = TokenTarget { protocol: "https".into(), host: host.clone(), path: None };
-            let request = vault::Request::GhCredential { target, action: vault::CredentialAction::Get };
+            let request = vault::Request::GhCredential {
+                target,
+                user: user.clone(),
+                action: vault::CredentialAction::Get,
+            };
             let error = match vault_request(core, request).await {
                 Ok(vault::Response::Credential(Some(_token))) => None,
                 Ok(vault::Response::Credential(None)) => Some(WorkerError::new(
@@ -443,7 +454,11 @@ async fn source_test(core: &Core, name: &str) -> Response {
                 Ok(_) => Some(unexpected_error()),
                 Err(error) => Some(error),
             };
-            checks.push(SourceCheck { what: format!("gh login for {host}"), error });
+            let what = match user {
+                Some(user) => format!("gh account {user} on {host}"),
+                None => format!("gh login for {host} (the active account)"),
+            };
+            checks.push(SourceCheck { what, error });
         }
         SourceKind::Helper { .. } => {}
         kind => {

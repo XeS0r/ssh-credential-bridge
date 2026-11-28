@@ -240,7 +240,7 @@ mod tests {
         Profile {
             name: "p".into(),
             ssh: ssh.then_some(SshPolicy { keys: KeySelection::All, confirm: Confirm::Never }),
-            gpg: GpgPolicy { sign: gpg, decrypt: false },
+            gpg: GpgPolicy { sign: gpg, decrypt: false, keys: None },
             hops,
             signing: None,
             git: if git {

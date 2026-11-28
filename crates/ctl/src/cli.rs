@@ -500,8 +500,25 @@ pub enum SourceCommand {
     /// Resolve a source's secret reference (or check its gh login) through the daemon;
     /// says whether it works, never shows the secret.
     Test(NameArg),
+    /// Change a source: for a gh source, which gh account it uses.
+    Set(SourceSetArgs),
     /// Remove a source; refused while a git rule uses it.
     Remove(NameWriteArgs),
+}
+
+/// Arguments of `source set`.
+#[derive(Debug, Clone, Args)]
+pub struct SourceSetArgs {
+    /// The `[source.*]` name.
+    pub name: String,
+    /// The gh account (GitHub login) whose tokens servers get (gh sources only).
+    #[arg(long, value_name = "LOGIN", conflicts_with = "no_user", required_unless_present = "no_user")]
+    pub user: Option<String>,
+    /// Use the account active in gh again (removes `user`).
+    #[arg(long)]
+    pub no_user: bool,
+    #[command(flatten)]
+    pub write: WriteArgs,
 }
 
 /// `source add …`.
@@ -543,6 +560,10 @@ pub struct GithubSourceArgs {
     /// GitHub host (default: github.com).
     #[arg(long)]
     pub host: Option<String>,
+    /// With `--auth gh`: the gh account (GitHub login) whose tokens servers get; without
+    /// it, the account active in gh, which `gh auth switch` changes.
+    #[arg(long, value_name = "LOGIN")]
+    pub user: Option<String>,
     /// With `--auth pat`: where the token is stored, e.g. `op://CI/github/credential`.
     #[arg(long, value_name = "REFERENCE", required_if_eq("auth", "pat"))]
     pub token: Option<String>,
@@ -593,6 +614,7 @@ pub struct GithubSourceArgs {
 /// The help after the options of `source add github`.
 const GITHUB_SOURCE_HELP: &str = "Examples:
   credential-bridge-ctl source add github github
+  credential-bridge-ctl source add github github-work --user my-work-login
   credential-bridge-ctl source add github ci --auth pat --token op://CI/github/credential
   credential-bridge-ctl source add github my-org --auth app --app-id 123456 \\
       --private-key op://Dev/bridge-app/private-key --max-permission contents=write
@@ -652,13 +674,20 @@ pub enum ProfileCommand {
 /// The long help of `profile set`.
 const PROFILE_SET_HELP: &str = "Change profile settings, given as KEY=VALUE:
 
-  ssh.keys=all|none|NAME[,NAME...]   upstreams whose keys the server sees
+  ssh.keys=all|none|ENTRY[,ENTRY...] keys the server sees; an ENTRY is an upstream
+                                     name (all its keys) or one key: SHA256:…, a
+                                     public key line, a .pub file or the comment of
+                                     a key in your agents (written as SHA256:…)
   ssh.confirm=always|never|DURATION  approval dialog for signatures, e.g. 8h
   hops.ssh=true|false                keys for hosts behind the server
   hops.git=true|false                git tokens for hosts behind the server
   hops.gpg=true|false                gpg for hosts behind the server
   signing=ssh                        ctl sets up ssh signing of git commits
   gpg=sign|decrypt|sign,decrypt|none what gpg may do (needs [gpg])
+  gpg.keys=KEY[,KEY...]              only these gpg keys; a KEY is a keygrip, a
+                                     fingerprint, key ID or e-mail address (written
+                                     as the keygrips of the (sub)keys for gpg=);
+                                     --unset gpg.keys allows every key again
 
 The profile `unregistered` (hosts without a [server.*] entry) is built in; only
 ssh.keys, ssh.confirm and hops.ssh can be loosened there, with the warnings of

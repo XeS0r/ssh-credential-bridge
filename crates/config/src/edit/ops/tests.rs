@@ -4,7 +4,8 @@ use credential_bridge_proto::ipc::git::{Access, TokenScope};
 
 use super::*;
 use crate::paths::{PathVars, Paths, TargetOs};
-use crate::{Config, Confirm, KeySelection, SocketSpec, SourceKind};
+use crate::test_support::test_key;
+use crate::{Config, Confirm, KeyEntry, KeySelection, SocketSpec, SourceKind};
 
 fn paths(home: &Path) -> Paths {
     let vars = PathVars { home: Some(home.as_os_str().to_owned()), ..PathVars::default() };
@@ -110,6 +111,35 @@ fn upstreams() {
     assert!(matches!(doc.remove_upstream("fido"), Err(EditError::NotFound { .. })));
 }
 
+/// The fix for a list with single keys keeps them as fingerprints, so a public key line
+/// whose comment holds a comma survives the comma-separated `ssh.keys=`.
+#[test]
+fn removal_hints_keep_single_keys_as_fingerprints() {
+    let fingerprint = |seed: u8| KeyEntry::parse(&test_key(seed)).unwrap().to_string();
+    let text = HAND.replace(
+        "ssh  = { keys = [\"yubikey\"] }",
+        &format!("ssh  = {{ keys = [\"yubikey\", \"{} me, laptop\", \"{}\"] }}", test_key(1), fingerprint(2)),
+    );
+    let (_dir, mut doc) = open(&text);
+    let value = format!("{},{}", fingerprint(1), fingerprint(2));
+    match doc.remove_upstream("yubikey") {
+        Err(EditError::InUse { users, fixes, .. }) => {
+            assert_eq!(users, ["profile.build.ssh.keys"]);
+            assert_eq!(
+                fixes,
+                [format!("credential-bridge-ctl profile set build ssh.keys={}", shell_word(&value))]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // What the hint sets is what remains.
+    assert_eq!(
+        setting(&format!("ssh.keys={value}")).value.to_string(),
+        format!("[\"{}\", \"{}\"]", fingerprint(1), fingerprint(2))
+    );
+    assert_eq!(doc.to_text(), text);
+}
+
 #[test]
 fn upstreams_in_use_are_not_removed() {
     let (_dir, mut doc) = open(HAND);
@@ -161,7 +191,8 @@ fn sources_of_every_kind() {
     let (dir, mut doc) = open(HAND);
     let max: Permissions = [("contents".to_owned(), Access::Write)].into();
     let sources = [
-        ("ghes", NewSource::GithubGh { host: Some("github.example.com".into()) }),
+        ("ghes", NewSource::GithubGh { host: Some("github.example.com".into()), user: None }),
+        ("work", NewSource::GithubGh { host: None, user: Some("andre-work".into()) }),
         ("ci", NewSource::GithubPat { host: None, token: token("op://CI/github/credential") }),
         (
             "app",
@@ -204,7 +235,11 @@ fn sources_of_every_kind() {
     assert!(text.find("[source.helper]").unwrap() < text.find("# build servers").unwrap(), "{text}");
     let config = valid(&dir, &doc);
     assert!(
-        matches!(&config.sources["ghes"].kind, SourceKind::GithubGh { host } if host == "github.example.com")
+        matches!(&config.sources["ghes"].kind, SourceKind::GithubGh { host, user: None } if host == "github.example.com")
+    );
+    assert!(
+        text.contains("[source.work]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\n"),
+        "{text}"
     );
     assert!(matches!(config.sources["ci"].kind, SourceKind::GithubPat { .. }));
     assert!(matches!(config.sources["app"].kind, SourceKind::GithubApp { app_id: 7, .. }));
@@ -268,10 +303,21 @@ fn profile_settings_parse_and_check_values() {
     ] {
         assert_eq!(setting(text).value.to_string(), value, "{text}");
     }
+    // Single keys: a fingerprint as written, a public key line as its fingerprint.
+    let fingerprint = ssh_key::PublicKey::from_openssh(&test_key(1))
+        .unwrap()
+        .fingerprint(ssh_key::HashAlg::Sha256)
+        .to_string();
+    let line = format!("{} me@laptop", test_key(1));
+    for text in [format!("ssh.keys=fido,{fingerprint}"), format!("ssh.keys=fido, {line},{fingerprint}")] {
+        assert_eq!(setting(&text).value.to_string(), format!("[\"fido\", \"{fingerprint}\"]"), "{text}");
+    }
     for (text, hint) in [
         ("ssh.keys", "KEY=VALUE"),
         ("ssh.key=all", "known keys: ssh.keys"),
-        ("ssh.keys=a b", "not an upstream name"),
+        ("ssh.keys=a b", "not a public key line"),
+        ("ssh.keys=fido,MD5:12:34", "only SHA256"),
+        ("ssh.keys=SHA256:AAAA", "not a valid SHA256 fingerprint"),
         ("ssh.keys=fido,all", "not an upstream name"),
         ("ssh.confirm=8", "a duration"),
         ("ssh.confirm=400d", "a duration"),
@@ -306,7 +352,7 @@ fn profiles() {
     assert!(doc.to_text().contains("[gpg]\n"));
     let config = valid(&dir, &doc);
     let ci = &config.profiles["ci"];
-    assert_eq!(ci.ssh.as_ref().unwrap().keys, KeySelection::Upstreams(vec!["fido".into()]));
+    assert_eq!(ci.ssh.as_ref().unwrap().keys, KeySelection::List(vec![KeyEntry::Upstream("fido".into())]));
     assert_eq!(ci.ssh.as_ref().unwrap().confirm, Confirm::Always);
     assert!(ci.hops.git && ci.hops.ssh && ci.gpg.sign && !ci.gpg.decrypt);
 
@@ -476,4 +522,76 @@ fn inline_tables_are_edited_in_place_and_odd_layouts_refused() {
     assert_eq!(other.to_text(), "version = 2\n[profile.p.ssh]\nkeys = \"all\"\nconfirm = \"8h\"\n");
     drop(dir);
     let _ = doc.to_text();
+}
+
+#[test]
+fn gh_source_user_is_set_and_removed() {
+    let (dir, mut doc) = open(HAND);
+    doc.add_source("gh", &NewSource::GithubGh { host: None, user: None }).unwrap();
+    doc.add_source("ci", &NewSource::GithubPat { host: None, token: token("op://CI/github/credential") })
+        .unwrap();
+    doc.set_source_user("gh", Some("andre")).unwrap();
+    assert!(doc.to_text().contains("[source.gh]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre\"\n"));
+    let config = valid(&dir, &doc);
+    assert!(
+        matches!(&config.sources["gh"].kind, SourceKind::GithubGh { user: Some(user), .. } if user == "andre")
+    );
+    doc.set_source_user("gh", None).unwrap();
+    assert!(!doc.to_text().contains("user ="));
+    let error = doc.set_source_user("ci", Some("andre")).unwrap_err().to_string();
+    assert!(error.contains("only for gh sources"), "{error}");
+    assert!(matches!(doc.set_source_user("nope", None), Err(EditError::NotFound { .. })));
+}
+
+/// `gpg.keys` turns `gpg = [...]` into the table form; `gpg=` then sets its `allow`, and
+/// unsetting the keys goes back to the list form.
+#[test]
+fn gpg_keys_use_the_table_form() {
+    const A: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+    const B: &str = "89ABCDEF0123456789ABCDEF0123456789ABCDEF";
+    let text = HAND.replace("[profile.dev]\n", "[gpg]\n\n[profile.dev]\ngpg = [\"sign\"]   # signing only\n");
+    let (dir, mut doc) = open(&text);
+    doc.set_profile("dev", &setting(&format!("gpg.keys={},{B},{A}", A.to_ascii_lowercase()))).unwrap();
+    let written = doc.to_text();
+    assert!(
+        written.contains(&format!(
+            "gpg = {{ allow = [\"sign\"], keys = [\"{A}\", \"{B}\"] }}   # signing only\n"
+        )),
+        "{written}"
+    );
+    let config = valid(&dir, &doc);
+    let gpg = &config.profiles["dev"].gpg;
+    assert!(gpg.sign && !gpg.decrypt);
+    assert_eq!(gpg.keys.as_deref(), Some(&[A.to_owned(), B.to_owned()][..]));
+
+    doc.set_profile("dev", &setting("gpg=sign,decrypt")).unwrap();
+    assert!(
+        doc.to_text()
+            .contains(&format!("gpg = {{ allow = [\"sign\", \"decrypt\"], keys = [\"{A}\", \"{B}\"] }}"))
+    );
+    doc.unset_profile("dev", ProfileKey::GpgKeys).unwrap();
+    assert!(doc.to_text().contains("gpg = [\"sign\", \"decrypt\"]   # signing only\n"), "{}", doc.to_text());
+    assert_eq!(valid(&dir, &doc).profiles["dev"].gpg.keys, None);
+    doc.unset_profile("dev", ProfileKey::GpgKeys).unwrap();
+
+    // Keys first, then the operations: one table.
+    doc.set_profile("build", &setting(&format!("gpg.keys={A}"))).unwrap();
+    doc.set_profile("build", &setting("gpg=decrypt")).unwrap();
+    assert!(
+        doc.to_text().contains(&format!("gpg = {{ keys = [\"{A}\"], allow = [\"decrypt\"] }}")),
+        "{}",
+        doc.to_text()
+    );
+    valid(&dir, &doc);
+
+    for (text, hint) in [
+        ("gpg.keys=", "is not a keygrip"),
+        ("gpg.keys=ABCD", "is not a keygrip"),
+        ("gpg.keys=me@example.com", "is not a keygrip"),
+    ] {
+        let error = ProfileSetting::parse(text).unwrap_err().to_string();
+        assert!(error.contains(hint), "{text}: {error}");
+    }
+    let error = doc.set_profile("unregistered", &setting(&format!("gpg.keys={A}"))).unwrap_err().to_string();
+    assert!(error.contains("allows only ssh.keys"), "{error}");
 }

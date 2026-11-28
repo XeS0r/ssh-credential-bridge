@@ -81,7 +81,10 @@ pub async fn resolve_token(
                 SourceKind::Helper { helper } => {
                     vault::Request::HelperCredential { helper: helper.clone(), target: token_target, action }
                 }
-                _ => vault::Request::GhCredential { target: token_target, action },
+                SourceKind::GithubGh { user, .. } => {
+                    vault::Request::GhCredential { target: token_target, user: user.clone(), action }
+                }
+                _ => unreachable!("only gh and helper sources get here"),
             };
             return match vault.request(request).await? {
                 // Nothing of it is cached in the bridge; only the lock counts.
@@ -402,7 +405,7 @@ impl GpgTunnel {
                     }
                 };
                 let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
-                let policy = ctx.profile.map(|profile| profile.gpg).unwrap_or_default();
+                let policy = ctx.profile.map(|profile| profile.gpg.clone()).unwrap_or_default();
                 match worker.request_with_fd_tracked(gpg::Request::Open { conn, policy }, fd).await {
                     Ok((gpg::Response::Opened(greeting), generation)) => {
                         self.conn = Some((conn, generation));

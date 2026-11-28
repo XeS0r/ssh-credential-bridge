@@ -17,6 +17,14 @@ pub const MAX_LINE_LEN: usize = 1000;
 /// (`ERR 67109115 Forbidden`).
 pub const ERR_FORBIDDEN: u32 = (4 << 24) | 251;
 
+/// `GPG_ERR_NO_SECKEY` with source gpg-agent, as gpg-agent answers `HAVEKEY` and
+/// `KEYINFO` for a key it does not hold (`ERR 67108881 No secret key <GPG Agent>`).
+pub const ERR_NO_SECRET_KEY: u32 = (4 << 24) | 17;
+
+/// gpg-agent's own description for [`ERR_NO_SECRET_KEY`]: a hidden key looks exactly
+/// like a missing one.
+pub const NO_SECRET_KEY_TEXT: &str = "No secret key <GPG Agent>";
+
 /// `GPG_ERR_ASS_UNKNOWN_CMD` with source gpg-agent.
 pub const ERR_UNKNOWN_COMMAND: u32 = (4 << 24) | 275;
 

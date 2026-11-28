@@ -8,12 +8,14 @@
 //! - [`assuan`]: Assuan line parsing and formatting.
 //! - [`filter`]: the command allowlist (sign / decrypt policy, always-blocked commands).
 //! - [`framing`]: how Assuan traffic is cut into `gpg-agent@credential-bridge` messages.
+//! - [`keys`]: single keys: which keygrips a server may use and learn about.
 //! - [`session`]: the worker-side state machine combining filter and framing.
 //! - [`shim`]: helpers for the remote shim (the `agent-program` arguments).
 
 pub mod assuan;
 pub mod filter;
 pub mod framing;
+pub mod keys;
 pub mod session;
 pub mod shim;
 

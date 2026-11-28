@@ -508,9 +508,13 @@ ssh-agent forwarding; in `profile.unregistered` all three are off.
   upstream ssh-agent sees the attempt and applies its own rules. An upstream's answer is
   not an error and never changes the proxy's decision.
 - **Key lists are rebuilt.** The identities of all upstreams are merged in configuration
-  order, without duplicates, and filtered by `profile.*.ssh.keys`; a profile without
-  `ssh` shows no keys. A connection that may not list keys (no profile, no `ssh`, a hop
-  without `hops.ssh`, a locked proxy) gets an empty list, as from an agent without keys.
+  order, without duplicates, and filtered by `profile.*.ssh.keys`: a key is shown if its
+  upstream is listed or the list names its SHA256 fingerprint (for a certificate: the
+  fingerprint of the key inside it, as `ssh-add -l` shows it), whichever upstream lists
+  it. A key that several upstreams list routes to the first one that may show it. A
+  profile without `ssh` shows no keys. A connection that may not list keys (no profile,
+  no `ssh`, a hop without `hops.ssh`, a locked proxy) gets an empty list, as from an
+  agent without keys.
 - **Signatures pass unchanged.** Sign requests go unchanged to the upstream that listed
   the key; answers come back unchanged. A sign request on a connection that has not
   listed keys makes the proxy list them first; a key outside the filtered list is never
@@ -583,16 +587,25 @@ result as git's path, so
 
 | Source (`type`, `auth`)                                     | Served by    | How                                                                                                                                                                                                                                   |
 | ----------------------------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `github`, `gh`                                              | vault worker | `gh auth git-credential get`; without login the hint `gh auth login --hostname <host>`                                                                                                                                                |
+| `github`, `gh`                                              | vault worker | with `user`, `gh auth token --hostname=<host> --user=<user>` (that account, whatever gh has active); without, `gh auth git-credential get` (the active account); without login the hint `gh auth login --hostname <host>`             |
 | `helper`                                                    | vault worker | any git credential helper (e.g. Git Credential Manager), `helper` as in `credential.helper`, called the way git calls it                                                                                                              |
 | `github` `pat`, `gitlab` `token`, `forgejo`/`gitea` `token` | git worker   | fine-grained PAT or personal, project or group token from the vault reference, cached in the worker until `erase`, a lock or a reload that changes the source (below), not at all with `cache = false`                                |
 | `github`, `app`                                             | git worker   | RS256 JWT from the private key, installation by owner (cached), `POST /app/installations/{id}/access_tokens` with `repositories` and `permissions` of the rule; cached until 5 minutes before expiry, not at all with `cache = false` |
 
 `type = "gitea"` is an alias of `forgejo`. GitHub sources take an optional `host`
-(default `github.com`). `crates/forge` holds the HTTP client (rustls, no redirects, 1
-MiB responses) and the token cache, keyed by the source's name and its configuration, so
-a reload that changes a reference never hands out the old token. Expired tokens and
-installation ids are dropped from the caches.
+(default `github.com`). gh keeps several accounts per host (gh 2.40 and later); a gh
+source with `user` uses that account, so one source per account and the rules decide
+which server gets which account. Nothing the server sends reaches gh but the host, so a
+server cannot ask for another account. Without `user` the active account is used, which
+`gh auth switch` changes for every server at once: `ctl check` warns about such a source
+while gh has several accounts for its host, and fails for a `user` gh does not have
+(both from `gh auth status --json hosts`, which lists logins, never tokens). `ctl init`
+proposes one source per account: `github` for the active one, `github-<login>` for the
+others. A gh token carries the rights of the whole account; only a GitHub App source
+limits a token to one repository. `crates/forge` holds the HTTP client (rustls, no
+redirects, 1 MiB responses) and the token cache, keyed by the source's name and its
+configuration, so a reload that changes a reference never hands out the old token.
+Expired tokens and installation ids are dropped from the caches.
 
 `erase` from git drops the git worker's cached token; `store` is ignored. `erase` never
 reaches `gh` or a local credential helper: it carries only host and path, and helpers
@@ -786,6 +799,20 @@ needed.
    blocks `SCD`, `KEYTOCARD`, `EXPORT_KEY`, `IMPORT_KEY`, `DELETE_KEY`,
    `PRESET_PASSPHRASE` and `GET_PASSPHRASE`. Denied commands get an `ERR` without
    reaching gpg-agent.
+4. With `gpg = { allow = [...], keys = [<keygrip>, …] }` only those keys exist for the
+   server (`crates/gpg`, `keys.rs`): `SIGKEY`/`SETKEY` are forwarded only with a listed
+   keygrip, and `PKSIGN`/`PKDECRYPT` only after gpg-agent accepted one in this
+   connection (`RESET` and a refused key clear it). `HAVEKEY` and `KEYINFO` for other
+   keys get gpg-agent's own `ERR 67108881 No secret key <GPG Agent>` without reaching
+   it, `HAVEKEY` with several keygrips asks only for the listed ones, and the answers of
+   `KEYINFO --list` and `HAVEKEY --list` are cut down to the listed keys. So `gpg -K` on
+   the server shows only those keys. gpg-agent names keys by keygrip;
+   `ctl profile set … gpg.keys=` also takes a fingerprint (of a primary key: the
+   keygrips of its (sub)keys that can do what `allow` says; of a subkey: that one), a
+   key ID, an e-mail address or a name (exactly one secret key must match), looked up
+   with the local `gpg --list-secret-keys --with-keygrip`, and writes keygrips.
+   `ctl check` warns about keygrips no local secret key has, and names the command when
+   one is a fingerprint.
 
 On the server, gpg looks for its agent at a fixed path per account. With
 `agent-program <path>/credential-bridge-remote` in `gpg.conf`, gpg starts the shim
@@ -1099,13 +1126,17 @@ $ credential-bridge-ctl log -f
   upstream that `add_to` or a profile's `ssh.keys` names is refused with the users and
   the command that fixes each (`server set … --profile`, `profile rule remove …`,
   `profile set … ssh.keys=…`).
-- **Values.** `profile set` takes `KEY=VALUE` (`ssh.keys=all|none|a,b`,
-  `ssh.confirm=always|never|8h`, `hops.ssh|git|gpg=true|false`, `signing=ssh`,
-  `gpg=sign,decrypt|none`) and `--unset KEY`; `profile.unregistered` takes only
-  `ssh.keys`, `ssh.confirm` and `hops.ssh`, and loosening it prints the warnings of
-  `check`. `source add` takes secrets only as references (`op://`, `bw://`,
-  `keepassxc://`, `pass://`, `cmd:` …); anything else is refused without repeating the
-  value, which may be the secret itself.
+- **Values.** `profile set` takes `KEY=VALUE` (`ssh.keys=all|none|a,b`, where an entry
+  may also be one key: `SHA256:…` as written; a public key line, a `.pub` file or the
+  comment of exactly one key the agents hold (asked from the daemon) written as its
+  fingerprint; `ssh.confirm=always|never|8h`, `hops.ssh|git|gpg=true|false`,
+  `signing=ssh`, `gpg=sign,decrypt|none`, `gpg.keys=…` with keygrips, fingerprints, key
+  IDs or e-mail addresses, written as keygrips in `gpg = { allow, keys }`) and
+  `--unset KEY`; `source set NAME --user LOGIN|--no-user` changes the account of a gh
+  source; `profile.unregistered` takes only `ssh.keys`, `ssh.confirm` and `hops.ssh`,
+  and loosening it prints the warnings of `check`. `source add` takes secrets only as
+  references (`op://`, `bw://`, `keepassxc://`, `pass://`, `cmd:` …); anything else is
+  refused without repeating the value, which may be the secret itself.
 - **`config show`** prints the effective configuration as TOML that loads to the same
   result, built-in values (default sockets, `confirm`, `hops`, `api_url`,
   `profile.unregistered`) marked `# built in`. **`config edit`** opens a copy in the
@@ -1343,6 +1374,11 @@ key_file = "~/Passwords/dev.keyx"          # optional
 type = "github"
 auth = "gh"
 
+[source.github-work]                       # a second gh account
+type = "github"
+auth = "gh"
+user = "my-work-login"                     # this one, whichever account gh has active
+
 [source.github-ci]
 type  = "github"
 auth  = "pat"
@@ -1363,7 +1399,8 @@ token = "bw://gitlab-team/token"
 
 # ── Profiles: what a server may do ───────────────────────────────────
 [profile.build]
-ssh  = { keys = ["yubikey"] }              # only these upstreams are visible
+# every key of upstream yubikey, plus one single key (ssh-add -l shows it)
+ssh  = { keys = ["yubikey", "SHA256:mVPwvezndPv/ARoIadVY98vAC0g+P/5633yTC4d/wXE"] }
 gpg  = ["sign"]                            # sign yes, decrypt no
 hops = { ssh = true, git = false, gpg = false }
 
@@ -1422,6 +1459,12 @@ git_config = false                         # ctl does not touch git config there
   example shows how to loosen it on purpose. `profile.default` from earlier development
   versions is rejected with a message that points to `profile.unregistered`. A profile
   without `ssh` shows no keys.
+- **Single keys.** `ssh.keys` entries are upstream names or single keys: a SHA256
+  fingerprint (`SHA256:…`, as `ssh-add -l` prints it) or a public key line, kept as its
+  fingerprint; a certificate line counts by the key inside it. Other hashes (`MD5:`,
+  `SHA512:`) are refused. Whether a key exists cannot be checked when loading (an agent
+  may be locked); such a key is simply not shown, and `ctl check` warns about every
+  fingerprint no upstream lists while the daemon runs.
 - **Validation** (`crates/config`) runs in stages: TOML syntax, detection of a 0.1 file,
   version, schema (unknown keys are errors) and semantic checks, which report every
   problem with its dotted location at once. A loaded configuration is always valid:
@@ -1520,11 +1563,12 @@ These points need a real system:
   reload, lock. Still open: a database with a key file, the error texts matched for a
   wrong password and a missing entry (checked only against a stand-in), storing secrets,
   and macOS. YubiKey challenge-response is out of scope for now.
-- **gpg shim:** the whole bridge path against a real gpg-agent, and reading
-  `/proc/<pid>/environ` of callers that are not dumpable or in another PID namespace.
-  (Checked with GnuPG 2.4.8: gpg starts an `agent-program` as
-  `<program> --homedir <dir> --use-standard-socket --daemon`, and a dead `SSH_AUTH_SOCK`
-  shows up as "no gpg-agent running".)
+- **gpg shim:** reading `/proc/<pid>/environ` of callers that are not dumpable or in
+  another PID namespace. The end-to-end test runs the whole bridge path against a real
+  gpg-agent (GnuPG in the NixOS test VMs): `gpg -K` and `gpg --clearsign` on the server
+  with a profile limited to one key. (Checked with GnuPG 2.4.8: gpg starts an
+  `agent-program` as `<program> --homedir <dir> --use-standard-socket --daemon`, and a
+  dead `SSH_AUTH_SOCK` shows up as "no gpg-agent running".)
 - **Landlock and seccomp:** the HTTPS path of the git worker (reqwest, rustls) under the
   sandbox against real GitHub; behaviour on older kernels.
 - **Signed macOS binaries:** needed for lasting Keychain approvals; releases are not

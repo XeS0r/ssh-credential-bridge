@@ -15,6 +15,7 @@ use credential_bridge_config::edit::{ConfigDocument, NewSource};
 use credential_bridge_config::paths::{Paths, TargetOs};
 
 use super::change::{Change, apply_doc, edit_error, tilde};
+use super::gh_accounts::GhAccount;
 use super::{Context, ask_terminal, in_path};
 use crate::cli::InitArgs;
 use crate::report::{Line, Report};
@@ -35,6 +36,9 @@ pub(crate) trait Environment {
     fn gpgconf(&self, name: &str) -> Option<PathBuf>;
     /// Whether `gh auth status` succeeds (gh exists and is logged in).
     fn gh_logged_in(&self) -> bool;
+    /// The gh accounts for github.com, the active one first; `None` if gh cannot list
+    /// them (missing, not logged in, or older than `--json hosts`).
+    fn gh_accounts(&self) -> Option<Vec<GhAccount>>;
     /// The system whose paths apply.
     fn os(&self) -> TargetOs;
 }
@@ -68,6 +72,10 @@ impl Environment for Machine {
                 .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|status| status.success())
+    }
+
+    fn gh_accounts(&self) -> Option<Vec<GhAccount>> {
+        super::gh_accounts::gh_accounts("github.com")
     }
 
     fn os(&self) -> TargetOs {
@@ -112,8 +120,17 @@ pub(crate) struct Proposal {
     pub agents: Vec<FoundAgent>,
     /// `agent.add_to`.
     pub add_to: Option<String>,
-    /// A `[source.github]` with `auth = "gh"`.
-    pub github: bool,
+    /// gh sources (`auth = "gh"`) for github.com: one per account, the active one first.
+    pub github: Vec<GhSource>,
+}
+
+/// A gh source `init` proposes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GhSource {
+    /// `[source.<name>]`: `github` for the active account, `github-<login>` for others.
+    pub name: String,
+    /// The account; `None` if gh is logged in but cannot list its accounts.
+    pub user: Option<String>,
 }
 
 /// Whether two socket paths are the same file.
@@ -192,7 +209,18 @@ pub(crate) fn detect(env: &dyn Environment, paths: &Paths, own: &[PathBuf]) -> P
     }
     // 1Password does not take keys from ssh-add.
     proposal.add_to = preferred_add_to(&proposal.agents);
-    proposal.github = env.gh_logged_in();
+    proposal.github = match env.gh_accounts() {
+        Some(accounts) => accounts
+            .into_iter()
+            .enumerate()
+            .map(|(index, account)| GhSource {
+                name: if index == 0 { "github".to_owned() } else { format!("github-{}", account.login) },
+                user: Some(account.login),
+            })
+            .collect(),
+        None if env.gh_logged_in() => vec![GhSource { name: "github".to_owned(), user: None }],
+        None => Vec::new(),
+    };
     proposal
 }
 
@@ -223,8 +251,12 @@ fn proposal_lines(proposal: &Proposal) -> Vec<Line> {
     if let Some(add_to) = &proposal.add_to {
         lines.push(Line::ok("add_to", format!("{add_to} (ssh-add through the proxy goes here)")));
     }
-    if proposal.github {
-        lines.push(Line::ok("source github", "gh is logged in to github.com"));
+    for source in &proposal.github {
+        let detail = match &source.user {
+            Some(user) => format!("gh account {user} on github.com"),
+            None => "gh is logged in to github.com (the active account)".to_owned(),
+        };
+        lines.push(Line::ok(format!("source {}", source.name), detail));
     }
     lines
 }
@@ -288,19 +320,30 @@ fn review(mut proposal: Proposal, ask: &mut dyn Ask, report: &mut Report) -> any
             _ => {}
         }
     }
-    if proposal.github {
-        proposal.github = choose(ask, report, "source github (gh, github.com)", false)? == 'a';
+    let mut github = Vec::new();
+    for source in std::mem::take(&mut proposal.github) {
+        let what = match &source.user {
+            Some(user) => format!("source {} (gh account {user}, github.com)", source.name),
+            None => format!("source {} (gh, github.com)", source.name),
+        };
+        if choose(ask, report, &what, false)? == 'a' {
+            github.push(source);
+        }
     }
+    proposal.github = github;
     Ok(proposal)
 }
 
 /// The comment `init` ends the file with.
 fn next_steps(proposal: &Proposal) -> String {
-    let source = if proposal.github {
-        "#   credential-bridge-ctl profile rule add dev 'https://github.com/my-org/*' --source github\n"
-    } else {
-        "#   credential-bridge-ctl source add github github\n\
-         #   credential-bridge-ctl profile rule add dev 'https://github.com/my-org/*' --source github\n"
+    let source = match proposal.github.first() {
+        Some(source) => format!(
+            "#   credential-bridge-ctl profile rule add dev 'https://github.com/my-org/*' --source {}\n",
+            source.name
+        ),
+        None => "#   credential-bridge-ctl source add github github\n\
+                 #   credential-bridge-ctl profile rule add dev 'https://github.com/my-org/*' --source github\n"
+            .to_owned(),
     };
     format!(
         "\n# Next: a profile says what a server may use; then add the server, e.g.\n\
@@ -327,8 +370,9 @@ fn render(path: &Path, proposal: &Proposal) -> anyhow::Result<String> {
     if let Some(add_to) = &proposal.add_to {
         doc.set_add_to(Some(add_to)).map_err(edit_error)?;
     }
-    if proposal.github {
-        doc.add_source("github", &NewSource::GithubGh { host: None }).map_err(edit_error)?;
+    for source in &proposal.github {
+        doc.add_source(&source.name, &NewSource::GithubGh { host: None, user: source.user.clone() })
+            .map_err(edit_error)?;
     }
     Ok(format!("{}{}", doc.to_text(), next_steps(proposal)))
 }
@@ -462,6 +506,8 @@ fn timestamp(secs: u64) -> String {
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
 
+    use credential_bridge_config::SourceKind;
+
     use super::*;
     use crate::commands::load_config;
     use crate::commands::test_support::{context, write_config};
@@ -473,6 +519,7 @@ mod tests {
         sockets: Vec<PathBuf>,
         gpgconf: Option<PathBuf>,
         gh: bool,
+        accounts: Option<Vec<GhAccount>>,
         os: Option<TargetOs>,
     }
 
@@ -489,6 +536,9 @@ mod tests {
         }
         fn gh_logged_in(&self) -> bool {
             self.gh
+        }
+        fn gh_accounts(&self) -> Option<Vec<GhAccount>> {
+            self.accounts.clone()
         }
         fn os(&self) -> TargetOs {
             self.os.unwrap_or(TargetOs::Linux)
@@ -515,6 +565,7 @@ mod tests {
             sockets: vec![auth, home.join(ONEPASSWORD_LINUX), gpg.clone()],
             gpgconf: Some(gpg),
             gh: true,
+            accounts: None,
             os: None,
         }
     }
@@ -553,7 +604,42 @@ mod tests {
             ]
         );
         assert_eq!(proposal.add_to.as_deref(), Some("ssh-agent"));
-        assert!(proposal.github);
+        assert_eq!(proposal.github, [GhSource { name: "github".into(), user: None }]);
+    }
+
+    /// With several gh accounts, one source each: the active one as `github`.
+    #[test]
+    fn one_source_per_gh_account() {
+        let (_dir, ctx) = context();
+        let mut env = full(&ctx);
+        env.accounts = Some(vec![
+            GhAccount { login: "andre-work".into(), active: true },
+            GhAccount { login: "andre".into(), active: false },
+        ]);
+        let proposal = detect(&env, &ctx.paths, &own(&ctx));
+        assert_eq!(
+            proposal.github,
+            [
+                GhSource { name: "github".into(), user: Some("andre-work".into()) },
+                GhSource { name: "github-andre".into(), user: Some("andre".into()) }
+            ]
+        );
+        let mut report = Report::default();
+        init_with(&ctx, &args(true, false, false), &env, None, &mut report).unwrap();
+        let text = std::fs::read_to_string(&ctx.config_path).unwrap();
+        assert!(
+            text.contains("[source.github]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre-work\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[source.github-andre]\ntype = \"github\"\nauth = \"gh\"\nuser = \"andre\"\n"),
+            "{text}"
+        );
+        assert!(report.text.contains("✓ source github-andre"), "{}", report.text);
+        let config = load_config(&ctx).unwrap();
+        assert!(
+            matches!(&config.sources["github-andre"].kind, SourceKind::GithubGh { user: Some(user), .. } if user == "andre")
+        );
     }
 
     #[test]
@@ -579,7 +665,7 @@ mod tests {
         assert_eq!(proposal.agents[0].name, "1password");
         assert_eq!(proposal.agents[0].why, "SSH_AUTH_SOCK");
         assert_eq!(proposal.add_to, None);
-        assert!(!proposal.github);
+        assert!(proposal.github.is_empty());
 
         // A socket of one ssh-agent run gets a warning; a missing socket is ignored.
         let env = Fake {

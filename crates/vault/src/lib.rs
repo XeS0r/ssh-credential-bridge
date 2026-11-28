@@ -73,8 +73,9 @@ impl<R: CommandRunner, C: Clock> VaultWorker<R, C> {
                 Response::Stored
             }
             Request::Status => Response::Status(self.vaults.status().await),
-            Request::GhCredential { target, action } => {
-                let token = git_sources::gh_credential(&self.vaults.runner, &target, action).await?;
+            Request::GhCredential { target, user, action } => {
+                let token =
+                    git_sources::gh_credential(&self.vaults.runner, &target, user.as_deref(), action).await?;
                 credential_response(token, action)
             }
             Request::HelperCredential { helper, target, action } => {
@@ -181,7 +182,9 @@ mod tests {
         let bin = FakeBin::new();
         bin.script(
             "gh",
-            r#"[ "$*" = "auth git-credential get" ] || exit 9
+            r#"if [ "$*" = "auth token --hostname=github.com --user=octo-work" ]; then echo gho_work; exit 0; fi
+if [ "$1 $2" = "auth token" ]; then echo "no oauth token found for github.com account x" >&2; exit 1; fi
+[ "$*" = "auth git-credential get" ] || exit 9
 grep -q '^host=github.com$' || exit 0
 printf 'username=octo\npassword=gho_token\n'"#,
         );
@@ -192,9 +195,26 @@ printf 'username=octo\npassword=gho_token\n'"#,
         let worker = worker(&bin);
         let target = TokenTarget { protocol: "https".into(), host: "github.com".into(), path: None };
 
-        let gh = Request::GhCredential { target: target.clone(), action: CredentialAction::Get };
+        let gh = Request::GhCredential { target: target.clone(), user: None, action: CredentialAction::Get };
         let Response::Credential(Some(token)) = worker.handle(gh).await.unwrap() else { panic!("no token") };
         assert_eq!((token.username.as_str(), token.password.expose()), ("octo", "gho_token"));
+        // Another account than the active one.
+        let work = Request::GhCredential {
+            target: target.clone(),
+            user: Some("octo-work".into()),
+            action: CredentialAction::Get,
+        };
+        let Response::Credential(Some(token)) = worker.handle(work).await.unwrap() else {
+            panic!("no token")
+        };
+        assert_eq!((token.username.as_str(), token.password.expose()), ("octo-work", "gho_work"));
+        let gone = Request::GhCredential {
+            target: target.clone(),
+            user: Some("x".into()),
+            action: CredentialAction::Get,
+        };
+        let error = worker.handle(gone).await.unwrap_err().to_string();
+        assert!(error.contains("no token for account x on github.com"), "{error}");
 
         let helper = format!("{}/git-credential-fake", bin.path().display());
         let request = Request::HelperCredential {

@@ -7,9 +7,7 @@ use credential_bridge_proto::ipc::git::{Permissions, TokenScope};
 
 use crate::error::Problem;
 use crate::known_hosts;
-use crate::model::{
-    Config, Confirm, GitRule, KeySelection, Profile, Server, ServerKeys, SocketSpec, Source, SourceKind,
-};
+use crate::model::{Config, Confirm, GitRule, Profile, Server, ServerKeys, SocketSpec, Source, SourceKind};
 use crate::paths::{TargetOs, check_socket_path};
 use crate::pattern::valid_host;
 
@@ -241,19 +239,17 @@ impl Checker<'_> {
             self.problem(&loc, format!("name {:?} differs from the table name", profile.name));
         }
         if let Some(ssh) = &profile.ssh {
-            if let KeySelection::Upstreams(names) = &ssh.keys {
-                for name in names {
-                    let known = self
-                        .config
-                        .agent
-                        .as_ref()
-                        .is_some_and(|agent| agent.upstreams.iter().any(|u| &u.name == name));
-                    if !known {
-                        self.problem(
-                            format!("{loc}.ssh.keys"),
-                            format!("{name:?} is not an [[agent.upstream]] name"),
-                        );
-                    }
+            for name in ssh.keys.upstreams() {
+                let known = self
+                    .config
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.upstreams.iter().any(|u| u.name == name));
+                if !known {
+                    self.problem(
+                        format!("{loc}.ssh.keys"),
+                        format!("{name:?} is not an [[agent.upstream]] name or a SHA256 fingerprint"),
+                    );
                 }
             }
             if let Confirm::Remember(confirm) = ssh.confirm

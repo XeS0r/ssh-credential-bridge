@@ -15,6 +15,7 @@ use toml_edit::{ArrayOfTables, InlineTable, Item, Table, TableLike, Value};
 use super::{ConfigDocument, EditError};
 use crate::UNREGISTERED_PROFILE;
 use crate::duration::{MAX_DURATION, parse_duration};
+use crate::key_entry::KeyEntry;
 use crate::pattern::UrlPattern;
 use crate::secret_ref::SecretRef;
 use crate::validate::valid_name;
@@ -27,6 +28,8 @@ pub enum NewSource {
     GithubGh {
         /// `host`; `None` for github.com.
         host: Option<String>,
+        /// `user`: the gh account; `None` for the account active in gh.
+        user: Option<String>,
     },
     /// `type = "github"`, `auth = "pat"`.
     GithubPat {
@@ -99,13 +102,15 @@ pub enum ProfileKey {
     HopsGpg,
     /// `signing`.
     Signing,
-    /// `gpg`.
+    /// `gpg` (the operations; `allow` in the table form).
     Gpg,
+    /// `gpg.keys`: the keygrips; writes the table form `{ allow = […], keys = […] }`.
+    GpgKeys,
 }
 
 impl ProfileKey {
     /// Every key, in the order of the documentation.
-    pub const ALL: [ProfileKey; 7] = [
+    pub const ALL: [ProfileKey; 8] = [
         ProfileKey::SshKeys,
         ProfileKey::SshConfirm,
         ProfileKey::HopsSsh,
@@ -113,6 +118,7 @@ impl ProfileKey {
         ProfileKey::HopsGpg,
         ProfileKey::Signing,
         ProfileKey::Gpg,
+        ProfileKey::GpgKeys,
     ];
 
     /// The dotted name, e.g. `ssh.keys`.
@@ -125,6 +131,7 @@ impl ProfileKey {
             ProfileKey::HopsGpg => "hops.gpg",
             ProfileKey::Signing => "signing",
             ProfileKey::Gpg => "gpg",
+            ProfileKey::GpgKeys => "gpg.keys",
         }
     }
 
@@ -138,6 +145,7 @@ impl ProfileKey {
             ProfileKey::HopsGpg => ("hops", Some("gpg")),
             ProfileKey::Signing => ("signing", None),
             ProfileKey::Gpg => ("gpg", None),
+            ProfileKey::GpgKeys => ("gpg", Some("keys")),
         }
     }
 
@@ -149,11 +157,15 @@ impl ProfileKey {
     /// The accepted values, for messages.
     pub fn expected(self) -> &'static str {
         match self {
-            ProfileKey::SshKeys => "all, none, or upstream names separated by commas (fido,yubikey)",
+            ProfileKey::SshKeys => {
+                "all, none, or upstream names and SHA256 fingerprints separated by commas \
+                 (fido,SHA256:…)"
+            }
             ProfileKey::SshConfirm => "always, never, or a duration such as 8h or 1h30m (at most 365d)",
             ProfileKey::HopsSsh | ProfileKey::HopsGit | ProfileKey::HopsGpg => "true or false",
             ProfileKey::Signing => "ssh",
             ProfileKey::Gpg => "sign, decrypt, sign,decrypt or none",
+            ProfileKey::GpgKeys => "keygrips (40 hex digits) separated by commas",
         }
     }
 }
@@ -205,22 +217,32 @@ impl ProfileSetting {
                 "all" => "all".into(),
                 "none" | "" => Value::Array(toml_edit::Array::new()),
                 list => {
-                    let mut names = toml_edit::Array::new();
-                    for name in list.split(',').map(str::trim) {
-                        if !valid_name(name) || name == "all" || name == "none" {
-                            return Err(EditError::Value {
-                                key: key.name().to_owned(),
-                                message: format!(
-                                    "{name:?} is not an upstream name; expected {}",
-                                    key.expected()
-                                ),
-                            });
-                        }
-                        if !names.iter().any(|known| known.as_str() == Some(name)) {
-                            names.push(name);
+                    let mut entries = toml_edit::Array::new();
+                    for text in list.split(',').map(str::trim) {
+                        let entry = match KeyEntry::parse(text) {
+                            Ok(KeyEntry::Upstream(name))
+                                if !valid_name(&name) || name == "all" || name == "none" =>
+                            {
+                                return Err(EditError::Value {
+                                    key: key.name().to_owned(),
+                                    message: format!(
+                                        "{name:?} is not an upstream name or a SHA256 fingerprint; \
+                                         expected {}",
+                                        key.expected()
+                                    ),
+                                });
+                            }
+                            // A public key line is written as its fingerprint.
+                            Ok(entry) => entry.to_string(),
+                            Err(message) => {
+                                return Err(EditError::Value { key: key.name().to_owned(), message });
+                            }
+                        };
+                        if !entries.iter().any(|known| known.as_str() == Some(entry.as_str())) {
+                            entries.push(entry);
                         }
                     }
-                    Value::Array(names)
+                    Value::Array(entries)
                 }
             },
             ProfileKey::SshConfirm => match value {
@@ -252,6 +274,24 @@ impl ProfileSetting {
                     }
                 }
                 Value::Array(operations)
+            }
+            ProfileKey::GpgKeys => {
+                let mut keygrips = toml_edit::Array::new();
+                for text in value.split(',').map(str::trim) {
+                    let Some(keygrip) = crate::load::parse_keygrip(text) else {
+                        return Err(EditError::Value {
+                            key: key.name().to_owned(),
+                            message: format!(
+                                "{text:?} is not a keygrip (40 hex digits, gpg -K --with-keygrip); expected {}",
+                                key.expected()
+                            ),
+                        });
+                    };
+                    if !keygrips.iter().any(|known| known.as_str() == Some(keygrip.as_str())) {
+                        keygrips.push(keygrip);
+                    }
+                }
+                Value::Array(keygrips)
             }
         };
         Ok(ProfileSetting { key, value })
@@ -304,6 +344,65 @@ impl KeepassxcKey {
             KeepassxcKey::KeyFile => "key_file",
         }
     }
+}
+
+/// Sets `allow` or `keys` of a profile's `gpg`. The list form `gpg = [...]` holds only
+/// the operations; `keys` turns it into `gpg = { allow = [...], keys = [...] }`, and the
+/// operations of the table form are set in its `allow`.
+fn set_gpg(profile: &mut dyn TableLike, name: &str, part: &str, value: Value) -> Result<(), EditError> {
+    let table_form = profile.get("gpg").is_some_and(|item| item.as_table_like().is_some());
+    if part == "allow" && !table_form {
+        set_value(profile, "gpg", value);
+        return Ok(());
+    }
+    if !table_form {
+        let mut table = InlineTable::new();
+        if let Some(allow) = profile.get("gpg").and_then(Item::as_value).cloned() {
+            let mut allow = allow;
+            allow.decor_mut().clear();
+            table.insert("allow", allow);
+        }
+        let mut table = Value::InlineTable(table);
+        if let Some(old) = profile.get("gpg").and_then(Item::as_value) {
+            *table.decor_mut() = old.decor().clone();
+        }
+        profile.insert("gpg", Item::Value(table));
+    }
+    let inline = profile.get("gpg").is_some_and(Item::is_inline_table);
+    let table = profile
+        .get_mut("gpg")
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| unsupported(format!("profile.{name}.gpg")))?;
+    match table.get_mut(part) {
+        Some(_) => set_value(table, part, value),
+        None => append_value(table, part, value, inline),
+    }
+    Ok(())
+}
+
+/// Removes `keys` from a profile's `gpg`: every key again. The table form left with only
+/// `allow` goes back to the list form.
+fn unset_gpg_keys(profile: &mut dyn TableLike, name: &str) -> Result<(), EditError> {
+    let inline = profile.get("gpg").is_some_and(Item::is_inline_table);
+    let Some(table) = profile.get_mut("gpg").and_then(Item::as_table_like_mut) else {
+        return Ok(());
+    };
+    remove_value(table, "keys", inline);
+    if table.is_empty() {
+        profile.remove("gpg");
+        return Ok(());
+    }
+    let only_allow = table.len() == 1 && table.contains_key("allow");
+    if only_allow && inline {
+        let mut allow = table
+            .get("allow")
+            .and_then(Item::as_value)
+            .cloned()
+            .ok_or_else(|| unsupported(format!("profile.{name}.gpg.allow")))?;
+        allow.decor_mut().clear();
+        set_value(profile, "gpg", allow);
+    }
+    Ok(())
 }
 
 /// The message for a part of the file written in a form ctl does not edit.
@@ -492,7 +591,7 @@ impl ConfigDocument {
                 continue;
             };
             let keys: Vec<String> = keys.iter().filter_map(|key| key.as_str().map(str::to_owned)).collect();
-            if keys.iter().any(|key| key == upstream) {
+            if keys.iter().any(|key| key.trim() == upstream) {
                 found.push((name, keys));
             }
         }
@@ -587,7 +686,12 @@ impl ConfigDocument {
         }
         for (profile, keys) in self.profiles_showing(name) {
             users.push(format!("profile.{profile}.ssh.keys"));
-            let rest: Vec<&str> = keys.iter().map(String::as_str).filter(|key| *key != name).collect();
+            // Public key lines as fingerprints: a comment may hold a comma.
+            let rest: Vec<String> = keys
+                .iter()
+                .filter(|key| key.trim() != name)
+                .map(|key| KeyEntry::parse(key).map_or_else(|_| key.clone(), |entry| entry.to_string()))
+                .collect();
             let value = if rest.is_empty() { "none".to_owned() } else { rest.join(",") };
             fixes.push(format!(
                 "credential-bridge-ctl profile set {} ssh.keys={}",
@@ -651,10 +755,13 @@ impl ConfigDocument {
             }
         };
         match source {
-            NewSource::GithubGh { host: h } => {
+            NewSource::GithubGh { host: h, user } => {
                 table.insert("type", toml_edit::value("github"));
                 table.insert("auth", toml_edit::value("gh"));
                 host(&mut table, h);
+                if let Some(user) = user {
+                    table.insert("user", toml_edit::value(user.as_str()));
+                }
             }
             NewSource::GithubPat { host: h, token } => {
                 table.insert("type", toml_edit::value("github"));
@@ -740,6 +847,27 @@ impl ConfigDocument {
         Ok(())
     }
 
+    /// Sets `user` of the gh source `[source.<name>]`; `None` removes it (the account
+    /// active in gh). Refused for other kinds of source.
+    pub fn set_source_user(&mut self, name: &str, user: Option<&str>) -> Result<(), EditError> {
+        let source = self
+            .table_like_mut(&["source", name])
+            .ok_or_else(|| EditError::NotFound { table: format!("source.{name}") })?;
+        if string_in(source, "type") != Some("github") || string_in(source, "auth") != Some("gh") {
+            return Err(EditError::Value {
+                key: format!("source.{name}.user"),
+                message: "user is only for gh sources (type = \"github\", auth = \"gh\")".to_owned(),
+            });
+        }
+        match user {
+            Some(user) => set_value(source, "user", user.into()),
+            None => {
+                source.remove("user");
+            }
+        }
+        Ok(())
+    }
+
     /// Removes `[section.name]` and an implicit `[section]` left empty.
     fn remove_child(&mut self, section: &str, name: &str) -> bool {
         let Some(table) = self.table_like_mut(&[section]) else { return false };
@@ -797,6 +925,11 @@ impl ConfigDocument {
             });
         }
         let profile = self.profile_mut(name)?;
+        match setting.key {
+            ProfileKey::Gpg => return set_gpg(profile, name, "allow", setting.value.clone()),
+            ProfileKey::GpgKeys => return set_gpg(profile, name, "keys", setting.value.clone()),
+            _ => {}
+        }
         let (outer, inner) = setting.key.parts();
         match inner {
             None => set_value(profile, outer, setting.value.clone()),
@@ -825,6 +958,9 @@ impl ConfigDocument {
             return Ok(());
         }
         let profile = self.profile_mut(name)?;
+        if key == ProfileKey::GpgKeys {
+            return unset_gpg_keys(profile, name);
+        }
         let (outer, inner) = key.parts();
         match inner {
             None => {

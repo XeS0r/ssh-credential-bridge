@@ -80,7 +80,7 @@ pub fn daemon_reload(ctx: &Context, report: &mut Report) -> ExitCode {
 }
 
 /// Sends one request that may take a while.
-fn slow_request(ctx: &Context, request: &Request) -> anyhow::Result<Response> {
+pub(crate) fn slow_request(ctx: &Context, request: &Request) -> anyhow::Result<Response> {
     let config = load_config(ctx).ok();
     let daemon = daemon_config(ctx, config.as_ref());
     let mut client = connect(&daemon, SLOW_CONTROL_TIMEOUT)?;

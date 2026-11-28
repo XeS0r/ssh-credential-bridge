@@ -833,8 +833,7 @@ pub(crate) fn profile_text(config: &Config, profile: &Profile) -> String {
         Some(policy) => {
             let keys = match &policy.keys {
                 KeySelection::All if config.agent.is_none() => "all keys (no [agent]: none)".to_owned(),
-                KeySelection::All => "all keys".to_owned(),
-                KeySelection::Upstreams(names) => format!("keys of {}", names.join(", ")),
+                keys => keys.describe(),
             };
             match policy.confirm {
                 Confirm::Remember(duration) => format!(
@@ -853,7 +852,10 @@ pub(crate) fn profile_text(config: &Config, profile: &Profile) -> String {
         (false, true) => "decrypt",
         (true, true) => "sign, decrypt",
     };
-    out.push_str(&format!("gpg         {gpg}\n"));
+    match &profile.gpg.keys {
+        Some(keys) if gpg != "no" => out.push_str(&format!("gpg         {gpg}, keys {}\n", keys.join(", "))),
+        _ => out.push_str(&format!("gpg         {gpg}\n")),
+    }
     let hops: Vec<&str> = [("ssh", profile.hops.ssh), ("git", profile.hops.git), ("gpg", profile.hops.gpg)]
         .into_iter()
         .filter_map(|(name, on)| on.then_some(name))
@@ -1081,6 +1083,26 @@ mod tests {
     use super::*;
     use crate::commands::test_support::{FakeShell, context, test_key, write_config};
     use crate::remote::KnownHostsMatch;
+
+    /// `server show` and `profile show` name upstreams and single keys.
+    #[test]
+    fn profile_text_names_single_keys() {
+        let (_dir, ctx) = context();
+        let fingerprint = credential_bridge_config::KeyEntry::parse(&test_key(1)).unwrap().to_string();
+        let base = "version = 2\n[[agent.upstream]]\nname = \"fido\"\nsocket = \"/fido.sock\"\n[profile.p]\n";
+        for (keys, expected) in [
+            (
+                format!("[\"fido\", \"{fingerprint}\"]"),
+                format!("ssh         keys of fido, key {fingerprint}\n"),
+            ),
+            (format!("[\"{fingerprint}\"]"), format!("ssh         key {fingerprint}\n")),
+            ("[]".to_owned(), "ssh         no keys\n".to_owned()),
+        ] {
+            let config = Config::parse(&format!("{base}ssh = {{ keys = {keys} }}\n"), &ctx.paths).unwrap();
+            let text = profile_text(&config, &config.profiles["p"]);
+            assert!(text.contains(&expected), "{keys}: {text}");
+        }
+    }
 
     const CONFIG: &str = r#"# my configuration
 version = 2

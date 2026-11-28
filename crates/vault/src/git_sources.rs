@@ -15,20 +15,26 @@ use crate::tool::{self, Owner};
 /// `--hostname <host>`.
 pub const GH_LOGIN_HINT: &str = "not logged in on your local machine: run gh auth login";
 
-/// Runs `gh auth git-credential get` (or `erase`) for `target`.
+/// A gh token for `target`: with `user`, `gh auth token --hostname=<host> --user=<user>`
+/// (that account, whichever is active in gh; the token's username is `user`); without,
+/// `gh auth git-credential get` (the active account).
 ///
 /// `erase` is ignored (gh's tokens are not git's to drop) and returns `Ok(None)` without
 /// running gh. Returns `Ok(None)` if gh answers without a password. Errors:
 /// [`VaultError::ProgramMissing`] without `gh`; [`VaultError::ToolFailed`] with
 /// [`GH_LOGIN_HINT`] and `--hostname <host>` in the detail when gh is not logged in (it
-/// then fails without a word).
+/// then fails without a word) or has no such account.
 pub async fn gh_credential<R: CommandRunner>(
     runner: &R,
     target: &TokenTarget,
+    user: Option<&str>,
     action: CredentialAction,
 ) -> Result<Option<GitToken>, VaultError> {
     if action == CredentialAction::Erase {
         return Ok(None);
+    }
+    if let Some(user) = user {
+        return gh_account_token(runner, &target.host, user).await;
     }
     let spec = CommandSpec::new("gh", ["auth", "git-credential", "get"]).with_stdin(request_text(target)?);
     let output = tool::run(runner, Owner::Program, &spec).await?;
@@ -42,6 +48,40 @@ pub async fn gh_credential<R: CommandRunner>(
         return Err(tool::failed("gh", &output));
     }
     token_from(output, "gh")
+}
+
+/// `gh auth token` for one account. The `=` forms keep a value from being read as a flag.
+async fn gh_account_token<R: CommandRunner>(
+    runner: &R,
+    host: &str,
+    user: &str,
+) -> Result<Option<GitToken>, VaultError> {
+    let spec = CommandSpec::new(
+        "gh",
+        ["auth".to_owned(), "token".to_owned(), format!("--hostname={host}"), format!("--user={user}")],
+    );
+    let output = tool::run(runner, Owner::Program, &spec).await?;
+    if !output.success() {
+        let said = output.stderr.trim();
+        let said = if said.is_empty() { String::new() } else { format!(" ({said})") };
+        return Err(VaultError::ToolFailed {
+            program: "gh".to_owned(),
+            detail: format!(
+                "no token for account {user} on {host}{said}: run gh auth login --hostname {}; \
+                 gh auth status lists the accounts",
+                tool::sh_quote(host)
+            ),
+        });
+    }
+    let token = output.stdout.expose().trim();
+    if token.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(GitToken {
+        username: user.to_owned(),
+        password: Secret::new(token.to_owned()),
+        expires_at: None,
+    }))
 }
 
 /// Runs a git credential helper for `target`.
@@ -280,7 +320,7 @@ mod tests {
     #[tokio::test]
     async fn gh_returns_the_token_and_sends_the_target() {
         let fake = Fake::answering(0, "protocol=https\nhost=github.com\nusername=octo\npassword=gho_x\n", "");
-        let token = gh_credential(&fake, &target(), CredentialAction::Get).await.unwrap().unwrap();
+        let token = gh_credential(&fake, &target(), None, CredentialAction::Get).await.unwrap().unwrap();
         assert_eq!(token.username, "octo");
         assert_eq!(token.password.expose(), "gho_x");
         let seen = fake.seen();
@@ -293,32 +333,63 @@ mod tests {
     #[tokio::test]
     async fn gh_without_login_hints_at_gh_auth_login() {
         let fake = Fake::answering(1, "", "");
-        let error = gh_credential(&fake, &target(), CredentialAction::Get).await.unwrap_err();
+        let error = gh_credential(&fake, &target(), None, CredentialAction::Get).await.unwrap_err();
         let message = error.to_string();
         assert!(message.contains(GH_LOGIN_HINT), "{message}");
         assert!(message.ends_with("gh auth login --hostname github.com"), "{message}");
 
         let fake = Fake::answering(1, "", "");
         let evil = TokenTarget { host: "$(x).example".into(), ..target() };
-        let message = gh_credential(&fake, &evil, CredentialAction::Get).await.unwrap_err().to_string();
+        let message = gh_credential(&fake, &evil, None, CredentialAction::Get).await.unwrap_err().to_string();
         assert!(message.ends_with("--hostname '$(x).example'"), "{message}");
     }
 
     #[tokio::test]
     async fn gh_errors_and_erase() {
         let fake = Fake::failing(io::ErrorKind::NotFound);
-        let error = gh_credential(&fake, &target(), CredentialAction::Get).await.unwrap_err();
+        let error = gh_credential(&fake, &target(), None, CredentialAction::Get).await.unwrap_err();
         assert_eq!(error, VaultError::ProgramMissing { program: "gh".into() });
 
         let fake = Fake::answering(2, "", "boom\n");
-        let error = gh_credential(&fake, &target(), CredentialAction::Get).await.unwrap_err();
+        let error = gh_credential(&fake, &target(), None, CredentialAction::Get).await.unwrap_err();
         assert_eq!(error.to_string(), "gh failed: exit status 2: boom");
 
         let fake = Fake::answering(0, "protocol=https\nhost=github.com\n", "");
-        assert_eq!(gh_credential(&fake, &target(), CredentialAction::Get).await.unwrap(), None);
+        assert_eq!(gh_credential(&fake, &target(), None, CredentialAction::Get).await.unwrap(), None);
 
         let fake = Fake::answering(0, "", "");
-        assert_eq!(gh_credential(&fake, &target(), CredentialAction::Erase).await.unwrap(), None);
+        assert_eq!(gh_credential(&fake, &target(), None, CredentialAction::Erase).await.unwrap(), None);
+        assert!(fake.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gh_account_uses_gh_auth_token() {
+        let fake = Fake::answering(0, "gho_work\n", "");
+        let token = gh_credential(&fake, &target(), Some("andre-work"), CredentialAction::Get)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((token.username.as_str(), token.password.expose()), ("andre-work", "gho_work"));
+        let seen = fake.seen();
+        assert_eq!(seen[0].program, "gh");
+        assert_eq!(seen[0].args, ["auth", "token", "--hostname=github.com", "--user=andre-work"]);
+        assert!(seen[0].stdin.is_none(), "nothing of the request reaches gh but the host");
+
+        let fake = Fake::answering(1, "", "no oauth token found for github.com account carol\n");
+        let message = gh_credential(&fake, &target(), Some("carol"), CredentialAction::Get)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("no token for account carol on github.com (no oauth token found"),
+            "{message}"
+        );
+        assert!(message.contains("gh auth status lists the accounts"), "{message}");
+
+        let fake = Fake::answering(0, "\n", "");
+        assert_eq!(gh_credential(&fake, &target(), Some("a"), CredentialAction::Get).await.unwrap(), None);
+        let fake = Fake::answering(0, "", "");
+        assert_eq!(gh_credential(&fake, &target(), Some("a"), CredentialAction::Erase).await.unwrap(), None);
         assert!(fake.seen().is_empty());
     }
 
