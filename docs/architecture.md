@@ -340,12 +340,12 @@ one of them:
   trusts only through a wildcard line (`*.example.com`), `--pin` pins the key ssh used,
   taken from that line: ssh has just verified it for this host, so the pattern does not
   matter. For a server that shows a host certificate signed by a trusted CA
-  (`@cert-authority`), `--pin` fetches the plain key with
-  `ssh-keyscan -T 5 -t <type> -p <port> -- <host name>` (up to three attempts, since a
-  scan may fail against sshd's `PerSourcePenalties`) and pins it only if its SHA256
-  fingerprint is the one ssh reported for the key in the certificate; the daemon matches
-  certificates by that key. Without `--pin` both cases stop with this advice: following
-  needs an exact entry.
+  (`@cert-authority`), `--pin` fetches the plain key through ssh as `server renew` does
+  (below), limited to the certificate's key type (up to three attempts, since a
+  connection may fail against sshd's `PerSourcePenalties`), and pins it only if its
+  SHA256 fingerprint is the one ssh reported for the key in the certificate; the daemon
+  matches certificates by that key. Without `--pin` both cases stop with this advice:
+  following needs an exact entry.
 
 Running `server add` again keeps the mode of the entry, so it is safe for a pinned
 server too: it keeps its pinned keys as they are, provided the key ssh used (for a host
@@ -437,6 +437,45 @@ when ssh does not write the files the daemon can read, when ssh trusts the serve
 through a wildcard line or a CA, or when a host key change should need your explicit
 `server add`. A pinned server whose key changes is an unregistered host until
 `server add` runs again.
+
+**A reinstalled server.** A new installation brings new host keys, which ssh refuses as
+changed, and takes `credential-bridge-remote` and the git setup with it.
+`ctl server renew NAME` handles both. First it asks ssh whether it trusts the server
+now: a connection with the user's ssh config (`ProxyJump`, CAs, patterns and the
+system's files apply) that stops after the host key, with every authentication method
+off, `BatchMode`, `StrictHostKeyChecking yes` and `UpdateHostKeys no`; ssh's debug log
+says whether known_hosts vouched for the key (`Found key in …`). If it did, known_hosts
+stays as it is. If not, ctl fetches the key the server offers the same way, but with an
+empty known_hosts of its own that ssh fills (`StrictHostKeyChecking accept-new`, names
+unhashed, no global file, no `KnownHostsCommand`) and `HostKeyAlgorithms` set to the
+plain algorithms the user's ssh accepts, those of the key types known_hosts lists for
+the server first. ssh takes the first one the server offers, so that is one key, of a
+type ssh negotiates anyway; ssh learns more keys itself at the next login when
+`UpdateHostKeys` is on. A key marked `@revoked` is refused (`RevokedHostKeys` applies
+already in ssh).
+
+ctl shows the old entries and the new key and changes known_hosts only when the user
+agrees (`[y/N]`, no by default) or `--expect SHA256:…` names the key. Without a terminal
+`--expect` is required: whoever agrees to an unchecked key lets a host in the middle
+take the server's place, so the fingerprint should be compared with the server's own,
+e.g. on its console. Before anything changes it checks that ssh stored the key under the
+name `ssh -G` gives (else the real connection named the server otherwise, e.g. through
+`CanonicalizeHostname`), that ssh keeps a known_hosts file of the user's (not `none` or
+`/dev/null`), that none of the files to change is a symbolic link (one managed
+elsewhere, as by home-manager, which `ssh-keygen -R` would replace with a plain file),
+and that `ssh-keygen -R` would remove no wildcard line: it removes every line whose
+pattern matches the name, also one that serves other hosts. Other names on a line it
+removes (an alias, an address) are named in the question. Then it removes every entry of
+the names ssh stored the key under (the known_hosts name, with `CheckHostIP` also the
+address) from the user's files with `ssh-keygen -R`, keeps each file as it was before as
+`<file>.old`, and adds the key to the first one, hashed if `HashKnownHosts` is on.
+Entries in the system's files are left alone and named, in the question and with the
+command that removes them. This is the one place where ctl writes an ssh file, always
+shown and agreed to. A pinned server whose pins do not hold the key needs the same
+agreement, also when known_hosts is fine. Then ctl sets the server up again as
+`server add` does, with its profile, its `git_config` and its mode: a pinned server
+keeps its pins, or, if the user agreed to replace them, is pinned to the agreed key
+alone, not to whatever else known_hosts lists for it.
 
 ### Unregistered and unrecognised hosts
 

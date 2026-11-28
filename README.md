@@ -303,8 +303,8 @@ you accept for the server's name in ssh (also through
 `server add buildserver --profile dev --pin` pins the keys known_hosts lists now
 instead; a server ssh trusts only through a wildcard line or a host certificate
 (`@cert-authority`) needs `--pin`, which pins the key ssh used (for a certificate the
-key in it, fetched with `ssh-keyscan` and checked against it), provided ssh verified it
-against known_hosts; with `StrictHostKeyChecking no` it did not, and nothing is pinned
+key in it, fetched through ssh and checked against it), provided ssh verified it against
+known_hosts; with `StrictHostKeyChecking no` it did not, and nothing is pinned
 ([when to pin](docs/architecture.md#host-keys-known_hosts-or-pinned)). Running
 `server add` again is safe: it keeps the server's mode, and a pinned server keeps its
 pinned keys (if ssh used another key, it stops before installing anything); `--pin` pins
@@ -457,7 +457,8 @@ the reasons behind it.
 | test which token a URL would get    | `credential-bridge-ctl server token NAME https://github.com/my-org/app`                                                     |
 | see what was asked and answered     | `credential-bridge-ctl log -f`                                                                                              |
 | find out why something doesn't work | `credential-bridge-ctl check`, `check NAME` or `check --all` (servers)                                                      |
-| follow a server's new host key      | nothing to do once ssh knows it (`ssh NAME`); pinned: `server add`                                                          |
+| follow a server's new host key      | nothing to do once ssh knows it (`ssh NAME`); pinned: `server renew NAME`                                                   |
+| set up a reinstalled server again   | `credential-bridge-ctl server renew NAME` (shows the new host key, replaces it in known_hosts once you agree)               |
 | see the vaults and what to do next  | `credential-bridge-ctl vault list`, `vault show NAME`                                                                       |
 | test the secret of a source         | `credential-bridge-ctl source test NAME` (never shows the secret)                                                           |
 | use a KeePassXC database file       | `credential-bridge-ctl vault setup keepassxc` (`vault forget keepassxc` undoes it)                                          |

@@ -73,17 +73,36 @@ pub trait RemoteShell {
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
-    /// The plain host keys of type `key_type` (an `ssh-keyscan -t` name such as
-    /// `ed25519`) that `hostname` offers on `port`, as `ssh-keyscan` prints them: one
-    /// scan with a 5 second timeout, connecting directly (ssh config, `ProxyJump`
-    /// included, does not apply).
-    fn keyscan(&self, hostname: &str, port: u16, key_type: &str) -> io::Result<String> {
-        check_host(hostname)?;
-        let output = Command::new("ssh-keyscan")
-            .args(["-T", "5", "-t", key_type, "-p", &port.to_string(), "--", hostname])
+    /// Connects to `host` as ssh does (ssh config, `ProxyJump` and known_hosts apply)
+    /// only as far as the host key: no authentication is tried and nothing is asked
+    /// (`BatchMode`), a changed or unknown key is refused (`StrictHostKeyChecking yes`)
+    /// and none is learnt (`UpdateHostKeys no`). Returns ssh's output and the host key
+    /// it was shown, with where known_hosts vouched for it (`None` if ssh got no key).
+    fn check_host_key(&self, host: &str) -> io::Result<(RemoteOutput, Option<UsedHostKey>)>;
+    /// The host key `host` offers now, fetched through ssh as [`RemoteShell::check_host_key`]
+    /// connects, but with an empty known_hosts of its own that ssh fills
+    /// (`StrictHostKeyChecking accept-new`, names unhashed): returns ssh's output and that
+    /// file (empty if ssh learnt no key). `algorithms` is the `HostKeyAlgorithms` list;
+    /// ssh takes the first the server offers. `RevokedHostKeys` still applies.
+    fn fetch_host_key(&self, host: &str, algorithms: &str) -> io::Result<(RemoteOutput, String)>;
+    /// Removes every entry for `name` from the known_hosts file `file` with
+    /// `ssh-keygen -R`, which keeps the previous file as `<file>.old`. Runs locally.
+    fn forget_host(&self, file: &Path, name: &str) -> io::Result<()> {
+        let output = Command::new("ssh-keygen")
+            .arg("-R")
+            .arg(name)
+            .arg("-f")
+            .arg(file)
             .stdin(Stdio::null())
             .output()?;
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "ssh-keygen -R {name} -f {} failed: {}",
+                file.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
     }
     /// What the local `ssh -V` prints (ssh writes it to stderr). Runs locally.
     fn ssh_version(&self) -> io::Result<String> {
@@ -164,6 +183,28 @@ trap - EXIT"#;
 /// command line) and fingerprints in SHA256.
 const FRESH_CONNECTION: &[&str] = &["-S", "none", "-o", "FingerprintHash=sha256"];
 
+/// Options for a connection that only looks at the host key: no authentication (nothing
+/// is asked, no agent is used, so no command runs; a server that lets anyone in runs
+/// `true`), no key learnt, no local command.
+const HOST_KEY_ONLY: &[&str] = &[
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "PubkeyAuthentication=no",
+    "-o",
+    "PasswordAuthentication=no",
+    "-o",
+    "KbdInteractiveAuthentication=no",
+    "-o",
+    "GSSAPIAuthentication=no",
+    "-o",
+    "HostbasedAuthentication=no",
+    "-o",
+    "UpdateHostKeys=no",
+    "-o",
+    "PermitLocalCommand=no",
+];
+
 impl SshShell {
     fn ssh(host: &str, argv: &[&str]) -> io::Result<Command> {
         check_host(host)?;
@@ -171,6 +212,17 @@ impl SshShell {
         command.args(SSH_OPTIONS).arg("--").arg(host).arg(remote_command(argv));
         Ok(command)
     }
+}
+
+/// A temporary directory only the user may enter (mode 0700, removed when dropped):
+/// whoever could write in it could put a host key of their own in the known_hosts file
+/// [`RemoteShell::fetch_host_key`] reads back.
+fn private_dir() -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt as _;
+    tempfile::Builder::new()
+        .prefix("credential-bridge-host-key-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
 }
 
 /// A private temporary file for ssh's debug log (`ssh -E`), removed when dropped.
@@ -253,6 +305,78 @@ impl RemoteShell for SshShell {
             .output()?;
         let text = std::fs::read_to_string(log.path()).unwrap_or_default();
         Ok((output_with_log(output, &text), used_host_key(&text)))
+    }
+
+    fn check_host_key(&self, host: &str) -> io::Result<(RemoteOutput, Option<UsedHostKey>)> {
+        check_host(host)?;
+        let log = debug_log()?;
+        let output = Command::new("ssh")
+            .args(SSH_OPTIONS)
+            .args(FRESH_CONNECTION)
+            .args(HOST_KEY_ONLY)
+            .args(["-o", "StrictHostKeyChecking=yes", "-v", "-E"])
+            .arg(log.path())
+            .arg("--")
+            .arg(host)
+            .arg("true")
+            .stdin(Stdio::null())
+            .output()?;
+        let text = std::fs::read_to_string(log.path()).unwrap_or_default();
+        Ok((output_with_log(output, &text), used_host_key(&text)))
+    }
+
+    fn fetch_host_key(&self, host: &str, algorithms: &str) -> io::Result<(RemoteOutput, String)> {
+        check_host(host)?;
+        if algorithms.is_empty() || algorithms.contains(|c: char| c.is_whitespace() || c == '"') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid host key algorithms {algorithms:?}"),
+            ));
+        }
+        let dir = private_dir()?;
+        let file = dir.path().join("known_hosts");
+        let path = file.display().to_string();
+        if path.contains(['"', '\\', '%', '$']) {
+            return Err(io::Error::other(format!("cannot pass the temporary file {path} to ssh")));
+        }
+        let output = Command::new("ssh")
+            .args(SSH_OPTIONS)
+            .args(FRESH_CONNECTION)
+            .args(HOST_KEY_ONLY)
+            .arg("-o")
+            .arg(format!("UserKnownHostsFile=\"{path}\""))
+            .args([
+                "-o",
+                "GlobalKnownHostsFile=/dev/null",
+                "-o",
+                "KnownHostsCommand=none",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+                "-o",
+                "HashKnownHosts=no",
+                "-o",
+                "VerifyHostKeyDNS=no",
+                "-o",
+            ])
+            .arg(format!("HostKeyAlgorithms={algorithms}"))
+            .args(["-o", "LogLevel=ERROR", "--"])
+            .arg(host)
+            .arg("true")
+            .stdin(Stdio::null())
+            .output()?;
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        Ok((
+            RemoteOutput {
+                status: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            },
+            text,
+        ))
     }
 
     fn probe(&self, host: &str, forward_socket: &Path) -> io::Result<ProbeRun> {
@@ -350,6 +474,11 @@ pub struct SshTarget {
     port: u16,
     host_key_alias: Option<String>,
     update_host_keys: Option<String>,
+    hash_known_hosts: bool,
+    /// `hostkeyalgorithms`, in ssh's order.
+    host_key_algorithms: Vec<String>,
+    /// `checkhostip`.
+    check_host_ip: bool,
     /// `userknownhostsfile` and `globalknownhostsfile` lines: option and value.
     known_hosts: Vec<(String, String)>,
 }
@@ -366,6 +495,9 @@ impl SshTarget {
             port: 22,
             host_key_alias: None,
             update_host_keys: None,
+            hash_known_hosts: false,
+            host_key_algorithms: Vec::new(),
+            check_host_ip: false,
             known_hosts: Vec::new(),
         };
         // ssh -G prints `key value` with one space and the value as it is: paths keep
@@ -377,6 +509,11 @@ impl SshTarget {
                 "port" => target.port = value.parse().unwrap_or(22),
                 "hostkeyalias" if value != "none" => target.host_key_alias = Some(value.to_owned()),
                 "updatehostkeys" => target.update_host_keys = Some(value.to_owned()),
+                "hashknownhosts" => target.hash_known_hosts = value == "yes",
+                "hostkeyalgorithms" => {
+                    target.host_key_algorithms = value.split(',').map(str::to_owned).collect();
+                }
+                "checkhostip" => target.check_host_ip = value == "yes",
                 "userknownhostsfile" | "globalknownhostsfile" => {
                     target.known_hosts.push((key.to_owned(), value.to_owned()));
                 }
@@ -412,6 +549,41 @@ impl SshTarget {
     /// `UserKnownHostsFile` is set or `VerifyHostKeyDNS` is on.
     pub fn updates_host_keys(&self) -> bool {
         !matches!(self.update_host_keys.as_deref(), Some("false" | "no"))
+    }
+
+    /// Whether ssh writes host names hashed (`HashKnownHosts yes`).
+    pub fn hashes_known_hosts(&self) -> bool {
+        self.hash_known_hosts
+    }
+
+    /// The host key algorithms ssh accepts (`HostKeyAlgorithms`), in its order; empty if
+    /// `ssh -G` names none.
+    pub fn host_key_algorithms(&self) -> &[String] {
+        &self.host_key_algorithms
+    }
+
+    /// Whether ssh also looks the server's address up in known_hosts (`CheckHostIP`).
+    pub fn checks_host_ip(&self) -> bool {
+        self.check_host_ip
+    }
+
+    /// The user's own known_hosts files for this host (`UserKnownHostsFile`; without it
+    /// OpenSSH's defaults below `home`), the first being the one ssh adds keys to. Errors
+    /// as [`SshTarget::known_hosts_files`].
+    pub fn user_known_hosts_files(&self, home: &Path) -> Result<Vec<PathBuf>, String> {
+        let user: Vec<&(String, String)> =
+            self.known_hosts.iter().filter(|(option, _)| option == "userknownhostsfile").collect();
+        if user.is_empty() {
+            return Ok(credential_bridge_config::known_hosts::default_files(home)
+                .into_iter()
+                .filter(|file| file.starts_with(home))
+                .collect());
+        }
+        let mut files = Vec::new();
+        for (option, value) in user {
+            files.extend(split_paths(option, value)?);
+        }
+        Ok(files)
     }
 
     /// The known_hosts files ssh reads for this host (`UserKnownHostsFile`, then
@@ -581,6 +753,13 @@ mod tests {
         assert!(check_host("").is_err());
         assert!(check_host("a b").is_err());
         assert!(check_host("buildserver").is_ok());
+    }
+
+    #[test]
+    fn the_host_key_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = private_dir().unwrap();
+        assert_eq!(std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[test]

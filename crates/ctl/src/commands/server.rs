@@ -18,7 +18,8 @@ use super::change::{Change, apply, apply_doc, edit_error};
 use super::probe;
 use super::{CONTROL_TIMEOUT, Context, VERSION, connect, load_config, printable};
 use crate::cli::{
-    ServerAddArgs, ServerNameArg, ServerRemoveArgs, ServerSetArgs, ServerUninstallArgs, SshConfigArgs,
+    ServerAddArgs, ServerNameArg, ServerRemoveArgs, ServerRenewArgs, ServerSetArgs, ServerUninstallArgs,
+    SshConfigArgs,
 };
 use crate::control::ControlError;
 use crate::remote::{self, REMOTE_BINARY, RemoteShell, SshShell, SshTarget, UsedHostKey};
@@ -39,10 +40,10 @@ pub fn server_add(ctx: &Context, args: &ServerAddArgs) -> anyhow::Result<()> {
     server_add_with(ctx, args, &SshShell, &mut Report::printing())
 }
 
-/// How often `server add --pin` scans a server for the key in its host certificate, and
-/// the pause between scans (a scan may fail against sshd's `PerSourcePenalties`).
-const KEYSCAN_ATTEMPTS: usize = 3;
-const KEYSCAN_PAUSE: Duration = Duration::from_secs(2);
+/// How often `server add --pin` fetches the key in a server's host certificate, and the
+/// pause between tries (one may fail against sshd's `PerSourcePenalties`).
+const FETCH_ATTEMPTS: usize = 3;
+const FETCH_PAUSE: Duration = Duration::from_secs(2);
 
 /// [`server_add`] with an explicit shell and report.
 ///
@@ -50,7 +51,7 @@ const KEYSCAN_PAUSE: Duration = Duration::from_secs(2);
 /// key and notes the host key ssh accepted), read its keys from known_hosts (where
 /// `ssh -G` says ssh looks them up) and require the used key among them (with `--pin`
 /// also a key ssh verified through a pattern line, or the key in a host certificate
-/// whose CA ssh found there, checked with `ssh-keyscan`; without flags a pinned server
+/// whose CA ssh found there, fetched through ssh; without flags a pinned server
 /// instead requires it among its pinned keys and reads nothing), validate the entry as
 /// it will be written and refuse keys another server has, install the binary, write the
 /// configuration, reload the daemon, set up git, check the ssh config, probe. Steps
@@ -62,16 +63,18 @@ pub fn server_add_with(
     shell: &dyn RemoteShell,
     report: &mut Report,
 ) -> anyhow::Result<()> {
-    add_with(ctx, args, shell, report, KEYSCAN_PAUSE)
+    add_with(ctx, args, shell, report, FETCH_PAUSE, None)
 }
 
-/// [`server_add_with`] with the pause between key scans.
+/// [`server_add_with`] with the pause between key fetches and, for `server renew`, the
+/// one key (its `SHA256:…` fingerprint) to pin instead of every key known_hosts lists.
 fn add_with(
     ctx: &Context,
     args: &ServerAddArgs,
     shell: &dyn RemoteShell,
     report: &mut Report,
-    keyscan_pause: Duration,
+    fetch_pause: Duration,
+    pin_only: Option<&str>,
 ) -> anyhow::Result<()> {
     let name = args.name.as_str();
     let config = load_config(ctx).context("fix the configuration before adding a server")?;
@@ -150,7 +153,21 @@ fn add_with(
         } else {
             let found =
                 Unlisted { name, used: &used, lookup: &lookup, files: &files, read: &read, keys: &keys };
-            found.key(pin, &ssh, shell, keyscan_pause)?
+            found.key(pin, &ssh, shell, fetch_pause)?
+        };
+        let pinned = match pin_only {
+            Some(agreed) if pin => {
+                let only: Vec<ssh_key::PublicKey> =
+                    pinned.into_iter().filter(|key| sha256(key) == agreed).collect();
+                if only.is_empty() {
+                    bail!(
+                        "ssh {name} used the host key {}, not the one agreed to ({agreed}); nothing was pinned",
+                        used.describe()
+                    );
+                }
+                only
+            }
+            _ => pinned,
         };
         (pinned, keys, origin)
     };
@@ -325,7 +342,7 @@ impl Unlisted<'_> {
     /// Following known_hosts needs an exact entry. With `pin`, ssh must have verified
     /// the key against a file read here (its debug log says where it found the key or
     /// the CA): then a plain key may come from any host line (the line's pattern does not
-    /// matter), the key in a host certificate from `ssh-keyscan`.
+    /// matter), the key in a host certificate fetched through ssh.
     fn key(
         &self,
         pin: bool,
@@ -351,10 +368,7 @@ impl Unlisted<'_> {
                 return Err(self.unverified());
             }
             let key = certified_key(shell, ssh, name, used, pause)?;
-            return Ok((
-                vec![key],
-                Some("the key in the host certificate, checked with ssh-keyscan".to_owned()),
-            ));
+            return Ok((vec![key], Some("the key in the host certificate, fetched through ssh".to_owned())));
         }
         match (
             known_hosts::key_with_fingerprint(self.read.iter().map(|(_, known)| known), &used.fingerprint),
@@ -386,9 +400,557 @@ impl Unlisted<'_> {
     }
 }
 
-/// The plain key of a server that showed ssh a host certificate: `ssh-keyscan` for the
-/// certificate's key type, accepted only if it is the key in the certificate (its
-/// fingerprint as ssh reported it). Up to [`KEYSCAN_ATTEMPTS`] scans, `pause` apart.
+/// How `server renew` asks: the question, the answer (end of input is an error).
+pub(crate) type AskFn<'a> = dyn FnMut(&str) -> std::io::Result<String> + 'a;
+
+/// `server renew NAME`.
+pub fn server_renew(ctx: &Context, args: &ServerRenewArgs) -> anyhow::Result<()> {
+    use std::io::IsTerminal as _;
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut ask = super::ask_terminal;
+    let ask = terminal.then_some(&mut ask as &mut AskFn<'_>);
+    server_renew_with(ctx, args, &SshShell, ask, &mut Report::printing(), FETCH_PAUSE)
+}
+
+/// [`server_renew`] with an explicit shell, a way to ask (`None` without a terminal) and
+/// report.
+///
+/// A reinstalled server has a new host key, which ssh refuses as changed. `renew` first
+/// asks ssh whether it trusts the server now ([`RemoteShell::check_host_key`]: ssh
+/// config, `ProxyJump`, CAs and patterns apply). If not, it fetches the key the server
+/// offers through ssh ([`RemoteShell::fetch_host_key`]), one key, of a type known_hosts
+/// lists for the server if the server still offers one, and shows it next to the old
+/// entries. Only when the user agrees (`[y/N]`) or `--expect` names it are the old
+/// entries removed from the user's known_hosts (`ssh-keygen -R`, keeping `<file>.old`)
+/// and the key added as ssh adds it (hashed with `HashKnownHosts yes`). A pinned server
+/// whose pinned keys do not hold the key needs the same agreement, also when known_hosts
+/// is fine. Then the server is set up again as `server add` does, with its profile, its
+/// git config setting and its mode (a pinned server is pinned again).
+pub(crate) fn server_renew_with(
+    ctx: &Context,
+    args: &ServerRenewArgs,
+    shell: &dyn RemoteShell,
+    ask: Option<&mut AskFn<'_>>,
+    report: &mut Report,
+    fetch_pause: Duration,
+) -> anyhow::Result<()> {
+    let name = args.name.as_str();
+    let config = load_config(ctx).context("fix the configuration before renewing a server")?;
+    let Some(server) = config.servers.get(name) else {
+        bail!(
+            "no [server.{name}] in {}; add it with credential-bridge-ctl server add {name}",
+            ctx.config_path.display()
+        );
+    };
+    let home = &ctx.paths.home;
+    let ssh = SshTarget::parse(&shell.ssh_g(name)?);
+    let lookup = ssh.lookup_name();
+    if let Some(problem) = known_hosts::lookup_name_problem(&lookup) {
+        bail!("ssh -G {name} gives the known_hosts name {lookup:?}, which {problem}");
+    }
+    let files = ssh.known_hosts_files(home).map_err(anyhow::Error::msg)?;
+    let read = read_known_hosts(&files, report);
+    let old = known_hosts::host_keys(read.iter().map(|(_, known)| known), &lookup);
+    let expected = |fingerprint: &str| args.expect.iter().any(|expected| expected.trim() == fingerprint);
+
+    // 1. Does ssh trust the server as it is now?
+    let (output, used) = shell.check_host_key(name).with_context(|| format!("cannot run ssh {name}"))?;
+    let Some(used) = used else {
+        bail!("cannot reach {name}: {}; nothing was changed", printable(&output.failure_reason()));
+    };
+
+    // 2. If not, the key it offers now, fetched through ssh.
+    let fetched = if used.verified.is_some() {
+        None
+    } else {
+        let algorithms =
+            fetch_algorithms(&ssh, |key_type| old.iter().any(|key| key.algorithm().as_str() == key_type));
+        if algorithms.is_empty() {
+            bail!(
+                "ssh accepts only host certificates for {name} (HostKeyAlgorithms), and renew needs a plain host \
+                 key; nothing was changed"
+            );
+        }
+        Some(fetch_host_key(shell, name, &lookup, &algorithms, &read)?)
+    };
+    let new_fingerprint = fetched.as_ref().map_or_else(|| used.fingerprint.clone(), |(_, key)| sha256(key));
+    let pinned = match &server.keys {
+        ServerKeys::Pinned(keys) => Some(keys.as_slice()),
+        ServerKeys::KnownHost(_) => None,
+    };
+    let pins_change = pinned.is_some_and(|keys| !keys.iter().any(|key| sha256(key) == new_fingerprint));
+
+    let mut known_hosts_changed = false;
+    if fetched.is_none() && !pins_change {
+        if !args.expect.is_empty() && !expected(&used.fingerprint) {
+            bail!(
+                "ssh trusts the host key {} of {name}, which --expect does not name; nothing was changed",
+                used.describe()
+            );
+        }
+        report.push(Line::ok("host key", format!("{lookup}: unchanged, ssh trusts {}", used.describe())));
+    } else {
+        // 3. Show what changes and get the user's agreement.
+        let plan = match &fetched {
+            Some((names, key)) => Some(KnownHostsPlan::new(names, key, &ssh, &files, &read, home)?),
+            None => None,
+        };
+        let mut nodes: Vec<Node> = Vec::new();
+        if let Some((_, key)) = &fetched {
+            nodes.extend(
+                old.iter().map(|key| Node::new(format!("old     {}   (known_hosts)", fingerprint(key)))),
+            );
+            if old.is_empty() {
+                nodes.push(Node::new(format!("old     none in known_hosts for {lookup}")));
+            }
+            nodes.push(Node::new(format!("new     {}   (ssh {name})", fingerprint(key))));
+        } else {
+            nodes.push(Node::new(format!("ssh     {}   (trusted by known_hosts)", used.describe())));
+        }
+        if let (true, Some(keys)) = (pins_change, pinned) {
+            nodes.push(Node::with(
+                "pinned  in the configuration, replaced by the new key",
+                keys.iter().map(|key| Node::new(fingerprint(key))).collect(),
+            ));
+        }
+        let headline = if fetched.is_some() { "host key changed" } else { "pinned host keys differ" };
+        let mut tree = format!("{name}  {headline}\n");
+        draw(&nodes, "", &mut tree);
+        report.show(&tree);
+
+        if !args.expect.is_empty() {
+            if !expected(&new_fingerprint) {
+                bail!(
+                    "{name} offers the host key {new_fingerprint} now, which --expect does not name; nothing was \
+                     changed"
+                );
+            }
+        } else if let Some(ask) = ask {
+            let mut text = String::new();
+            if let Some((_, key)) = &fetched {
+                text.push_str(&format!(
+                    "\nCompare the new fingerprint with the server's own, e.g. on its console:\n  ssh-keygen -lf {}\n",
+                    host_key_file(key)
+                ));
+            }
+            if let Some(plan) = &plan {
+                text.push_str(&plan.describe(home));
+            }
+            if pins_change {
+                text.push_str(&format!(
+                    "{name} is pinned: its pinned keys in {} are replaced by this key alone.\n",
+                    home_relative(&ctx.config_path, home)
+                ));
+            }
+            report.show(&text);
+            let answer = ask("Trust the new host key? [y/N] ").context("no answer; nothing was changed")?;
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                bail!("the new host key of {name} is not trusted; nothing was changed");
+            }
+        } else {
+            bail!(
+                "the host key of {name} changed; run this on a terminal to compare and agree, or give the new \
+                 fingerprint with --expect {new_fingerprint}; nothing was changed"
+            );
+        }
+        if let Some(plan) = &plan {
+            plan.apply(shell, home, report)?;
+            known_hosts_changed = true;
+        }
+    }
+
+    // 4. Set the server up again, as it was: a pinned server keeps its pins, unless the
+    // user agreed to replace them, then it is pinned to the agreed key alone.
+    let add = ServerAddArgs {
+        name: name.to_owned(),
+        profile: server.profile.clone(),
+        no_git_config: !server.git_config,
+        pin: pins_change,
+        follow: false,
+        remote_binary: args.remote_binary.clone(),
+        dry_run: false,
+    };
+    let pin_only = pins_change.then_some(new_fingerprint.as_str());
+    let result = add_with(ctx, &add, shell, report, fetch_pause, pin_only);
+    if known_hosts_changed {
+        return result.context(format!(
+            "known_hosts was updated as shown, but setting {name} up again failed; fix the cause and run this again"
+        ));
+    }
+    result
+}
+
+/// The host key algorithms to fetch a plain key with: those ssh accepts
+/// (`HostKeyAlgorithms`, OpenSSH's defaults if `ssh -G` names none) without
+/// certificates, the ones for key types `preferred` holds first.
+fn fetch_algorithms(ssh: &SshTarget, preferred: impl Fn(&str) -> bool) -> String {
+    let defaults = DEFAULT_HOST_KEY_ALGORITHMS.map(str::to_owned);
+    let accepted =
+        if ssh.host_key_algorithms().is_empty() { &defaults[..] } else { ssh.host_key_algorithms() };
+    let plain: Vec<&String> =
+        accepted.iter().filter(|algorithm| !algorithm.ends_with("-cert-v01@openssh.com")).collect();
+    let (first, rest): (Vec<&String>, Vec<&String>) =
+        plain.into_iter().partition(|algorithm| preferred(key_type_of(algorithm)));
+    first.into_iter().chain(rest).map(String::as_str).collect::<Vec<_>>().join(",")
+}
+
+/// OpenSSH's plain host key algorithms, in its default order.
+const DEFAULT_HOST_KEY_ALGORITHMS: [&str; 6] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
+];
+
+/// The key type of a host key algorithm (`rsa-sha2-512` signs with an `ssh-rsa` key).
+fn key_type_of(algorithm: &str) -> &str {
+    match algorithm {
+        "rsa-sha2-256" | "rsa-sha2-512" => "ssh-rsa",
+        other => other,
+    }
+}
+
+/// The host key `name` offers for `algorithms`, fetched through ssh, with the names ssh
+/// stored it under (the known_hosts name, with `CheckHostIP` also the address). A key
+/// revoked in known_hosts is refused, and so is a key ssh did not store under `lookup`,
+/// the name it looks the server up by (`ssh -G`): the real connection named the server
+/// otherwise (`CanonicalizeHostname`?).
+fn fetch_host_key(
+    shell: &dyn RemoteShell,
+    name: &str,
+    lookup: &str,
+    algorithms: &str,
+    read: &[(PathBuf, KnownHosts)],
+) -> anyhow::Result<(Vec<String>, ssh_key::PublicKey)> {
+    let (output, text) =
+        shell.fetch_host_key(name, algorithms).with_context(|| format!("cannot run ssh {name}"))?;
+    let Some((names, key)) = learnt_key(&text) else {
+        bail!("ssh {name} showed no host key: {}; nothing was changed", printable(&output.failure_reason()));
+    };
+    if known_hosts::is_revoked(read.iter().map(|(_, known)| known), &key) {
+        bail!(
+            "{name} offers the host key {}, which known_hosts marks @revoked; nothing was changed",
+            fingerprint(&key)
+        );
+    }
+    if !names.iter().any(|stored| stored == lookup) {
+        bail!(
+            "ssh {name} stored the host key under {}, not under {lookup} as ssh -G {name} says; check \
+             CanonicalizeHostname and HostKeyAlias for {name}; nothing was changed",
+            names.join(", ")
+        );
+    }
+    Ok((names, key))
+}
+
+/// The first key in a known_hosts file ssh wrote (`host[,address] type base64` lines,
+/// names unhashed) and every name it stored that key under, lowercase.
+fn learnt_key(text: &str) -> Option<(Vec<String>, ssh_key::PublicKey)> {
+    let mut found: Option<(Vec<String>, ssh_key::PublicKey)> = None;
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let mut fields = line.split_whitespace();
+        let (Some(hosts), Some(kind), Some(data)) = (fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(key) = ssh_key::PublicKey::from_openssh(&format!("{kind} {data}")) else { continue };
+        let (names, first) = found.get_or_insert_with(|| (Vec::new(), key.clone()));
+        if first.key_data() != key.key_data() {
+            continue;
+        }
+        for host in hosts.split(',').map(str::to_ascii_lowercase) {
+            if known_hosts::lookup_name_problem(&host).is_none() && !names.contains(&host) {
+                names.push(host);
+            }
+        }
+    }
+    found
+        .filter(|(names, _)| !names.is_empty())
+        .map(|(names, key)| (names, ssh_key::PublicKey::new(key.key_data().clone(), "")))
+}
+
+/// The file on the server that holds a host key of this type.
+fn host_key_file(key: &ssh_key::PublicKey) -> &'static str {
+    match key.algorithm() {
+        ssh_key::Algorithm::Ecdsa { .. } => "/etc/ssh/ssh_host_ecdsa_key.pub",
+        ssh_key::Algorithm::Rsa { .. } => "/etc/ssh/ssh_host_rsa_key.pub",
+        _ => "/etc/ssh/ssh_host_ed25519_key.pub",
+    }
+}
+
+/// How `server renew` changes known_hosts, prepared and checked before anything
+/// changes.
+struct KnownHostsPlan {
+    /// The names the new key is stored under.
+    names: Vec<String>,
+    /// The user's files with lines `ssh-keygen -R` removes for these names.
+    forget: Vec<Forget>,
+    /// Other files (the system's) that list one of the names; not changed.
+    others: Vec<PathBuf>,
+    /// The file the key is added to, and the lines.
+    target: PathBuf,
+    lines: String,
+    hashed: bool,
+    key_type: String,
+}
+
+/// One of the user's files and what `ssh-keygen -R` removes from it.
+struct Forget {
+    file: PathBuf,
+    /// The names with lines in the file.
+    names: Vec<String>,
+    /// Other names on those lines, which go with them.
+    others: Vec<String>,
+}
+
+impl KnownHostsPlan {
+    /// Fails, changing nothing, if ssh keeps no known_hosts file of the user's for the
+    /// server, if a file to change is a symbolic link (managed elsewhere, as by
+    /// home-manager; `ssh-keygen -R` would replace the link with a file) or if
+    /// `ssh-keygen -R` would also remove a wildcard line, which may serve other hosts.
+    fn new(
+        names: &[String],
+        key: &ssh_key::PublicKey,
+        ssh: &SshTarget,
+        files: &[PathBuf],
+        read: &[(PathBuf, KnownHosts)],
+        home: &Path,
+    ) -> anyhow::Result<KnownHostsPlan> {
+        let user_files = ssh.user_known_hosts_files(home).map_err(anyhow::Error::msg)?;
+        let target = match user_files.first() {
+            Some(target) if target != Path::new("/dev/null") => target.clone(),
+            _ => bail!(
+                "ssh keeps no known_hosts file of yours for this server (UserKnownHostsFile none or /dev/null), \
+                 so the new host key cannot be stored; nothing was changed"
+            ),
+        };
+        let mut forget = Vec::new();
+        for file in files.iter().filter(|file| user_files.contains(file)) {
+            let text = match std::fs::read_to_string(file) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => bail!("cannot read {}: {error}; nothing was changed", file.display()),
+            };
+            let mut entry = Forget { file: file.clone(), names: Vec::new(), others: Vec::new() };
+            for (number, line) in text.lines().enumerate() {
+                for name in names {
+                    match known_hosts::removal(line, name) {
+                        known_hosts::Removal::Kept => {}
+                        known_hosts::Removal::Pattern(pattern) => bail!(
+                            "{}:{} lists the pattern {pattern}, which matches {name}: removing the old entries \
+                             of {name} with ssh-keygen -R would remove that line too, for every host it covers. \
+                             Narrow or remove it yourself, then run this again; nothing was changed",
+                            home_relative(file, home),
+                            number + 1
+                        ),
+                        known_hosts::Removal::Exact { others } => {
+                            if !entry.names.contains(name) {
+                                entry.names.push(name.clone());
+                            }
+                            for other in others {
+                                if !names.contains(&other.to_ascii_lowercase())
+                                    && !entry.others.contains(&other)
+                                {
+                                    entry.others.push(other);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !entry.names.is_empty() {
+                forget.push(entry);
+            }
+        }
+        let others: Vec<PathBuf> = read
+            .iter()
+            .filter(|(file, _)| !user_files.contains(file))
+            .filter(|(_, known)| names.iter().any(|name| !known_hosts::host_keys([known], name).is_empty()))
+            .map(|(file, _)| file.clone())
+            .collect();
+        for file in forget.iter().map(|forget| &forget.file).chain([&target]) {
+            if std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                bail!(
+                    "{} is a symbolic link, probably managed elsewhere (home-manager?); ctl does not replace it. \
+                     Change the entries of {} where it is managed; nothing was changed",
+                    file.display(),
+                    names.join(", ")
+                );
+            }
+        }
+        let hashed = ssh.hashes_known_hosts();
+        let line = key_line(key).context("cannot write a host key")?;
+        let mut lines = String::new();
+        if hashed {
+            for name in names {
+                lines.push_str(&format!("{} {line}\n", known_hosts::hashed_name(name, &random_salt()?)));
+            }
+        } else {
+            lines.push_str(&format!("{} {line}\n", names.join(",")));
+        }
+        Ok(KnownHostsPlan {
+            names: names.to_vec(),
+            forget,
+            others,
+            target,
+            lines,
+            hashed,
+            key_type: key.algorithm().to_string(),
+        })
+    }
+
+    /// What [`KnownHostsPlan::apply`] will do, for the question.
+    fn describe(&self, home: &Path) -> String {
+        let names = self.names.join(", ");
+        let mut text = String::from("Trusting it\n");
+        for forget in &self.forget {
+            let file = home_relative(&forget.file, home);
+            let others = if forget.others.is_empty() {
+                String::new()
+            } else {
+                format!(" and, on the same lines, of {}", forget.others.join(", "))
+            };
+            text.push_str(&format!(
+                "  removes the entries of {}{others} from {file} (kept as {file}.old),\n",
+                forget.names.join(", ")
+            ));
+        }
+        text.push_str(&format!("  adds the new key for {names} to {}.\n", home_relative(&self.target, home)));
+        for file in &self.others {
+            text.push_str(&format!("{} lists {names} too; ctl does not change it.\n", file.display()));
+        }
+        text
+    }
+
+    /// Removes the old entries (`ssh-keygen -R`, once per name; the file as it was before
+    /// is kept as `<file>.old`), then adds the new key, as report lines.
+    fn apply(&self, shell: &dyn RemoteShell, home: &Path, report: &mut Report) -> anyhow::Result<()> {
+        let mut removed: Vec<String> = Vec::new();
+        let partly = |removed: &[String]| {
+            if removed.is_empty() {
+                "nothing was changed".to_owned()
+            } else {
+                format!(
+                    "the entries of {} were removed already, the previous files are kept as <file>.old; the new \
+                     key was not added",
+                    removed.join(", ")
+                )
+            }
+        };
+        for forget in &self.forget {
+            let shown = home_relative(&forget.file, home);
+            let before = std::fs::read(&forget.file)
+                .with_context(|| format!("cannot read {shown}; {}", partly(&removed)))?;
+            for name in &forget.names {
+                shell.forget_host(&forget.file, name).with_context(|| {
+                    format!("cannot remove the entries of {name} from {shown}; {}", partly(&removed))
+                })?;
+                removed.push(format!("{name} from {shown}"));
+            }
+            // ssh-keygen -R keeps the file as it was before each run: after the first of
+            // several, .old would hold a state in between.
+            let mut old = forget.file.as_os_str().to_owned();
+            old.push(".old");
+            write_private(Path::new(&old), &before).with_context(|| {
+                format!("cannot keep the previous {shown} as {shown}.old; {}", partly(&removed))
+            })?;
+            report.push(Line::ok(
+                "known_hosts",
+                format!(
+                    "{shown}: old entries of {} removed (previous file kept as {shown}.old)",
+                    forget.names.iter().chain(&forget.others).cloned().collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        }
+        for file in &self.others {
+            let commands: Vec<String> = self
+                .names
+                .iter()
+                .map(|name| format!("sudo ssh-keygen -R {name} -f {}", file.display()))
+                .collect();
+            report.push(
+                Line::warn(
+                    "known_hosts",
+                    format!("{} lists {} too; ctl does not change it", file.display(), self.names.join(", ")),
+                )
+                .with_hint(commands.join(" && ")),
+            );
+        }
+        let shown = home_relative(&self.target, home);
+        append_lines(&self.target, &self.lines).with_context(|| {
+            if removed.is_empty() {
+                format!("cannot add the new key to {shown}")
+            } else {
+                format!(
+                    "cannot add the new key to {shown}; the old entries are removed, the previous files kept as \
+                     <file>.old"
+                )
+            }
+        })?;
+        report.push(Line::ok(
+            "known_hosts",
+            format!(
+                "{shown}: {} added for {}{}",
+                self.key_type,
+                self.names.join(", "),
+                if self.hashed { " (hashed)" } else { "" }
+            ),
+        ));
+        Ok(())
+    }
+}
+
+/// Replaces `path` with `bytes`, mode 0600.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file =
+        std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path)?;
+    file.write_all(bytes)
+}
+
+/// Appends `lines` to a known_hosts file (created with mode 0600 if missing, its
+/// directory with mode 0700 as ssh creates `~/.ssh`), after a newline if its last line
+/// has none.
+fn append_lines(target: &Path, lines: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    if let Some(dir) = target.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let existing = std::fs::read_to_string(target).unwrap_or_default();
+    let lines = if !existing.is_empty() && !existing.ends_with('\n') {
+        format!("\n{lines}")
+    } else {
+        lines.to_owned()
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(target)
+        .with_context(|| format!("cannot open {}", target.display()))?;
+    file.write_all(lines.as_bytes()).with_context(|| format!("cannot write {}", target.display()))
+}
+
+/// 20 random bytes, the salt of a hashed known_hosts name.
+fn random_salt() -> anyhow::Result<[u8; 20]> {
+    use std::io::Read as _;
+    let mut salt = [0u8; 20];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut salt))
+        .context("cannot read /dev/urandom")?;
+    Ok(salt)
+}
+
+/// The plain key of a server that showed ssh a host certificate, fetched through ssh for
+/// the certificate's key type, accepted only if it is the key in the certificate (its
+/// fingerprint as ssh reported it). Up to [`FETCH_ATTEMPTS`] tries, `pause` apart.
 fn certified_key(
     shell: &dyn RemoteShell,
     ssh: &SshTarget,
@@ -396,60 +958,48 @@ fn certified_key(
     used: &UsedHostKey,
     pause: Duration,
 ) -> anyhow::Result<ssh_key::PublicKey> {
-    let key_type = keyscan_type(&used.algorithm)
-        .with_context(|| format!("ssh-keyscan cannot ask for {} keys; nothing was pinned", used.algorithm))?;
-    let (hostname, port) = (ssh.hostname(), ssh.port());
+    let algorithms = fetch_algorithms(ssh, |key_type| key_type == used.algorithm);
+    let algorithms: Vec<&str> =
+        algorithms.split(',').filter(|algorithm| key_type_of(algorithm) == used.algorithm).collect();
+    if algorithms.is_empty() {
+        bail!(
+            "ssh does not accept plain {} host keys (HostKeyAlgorithms); nothing was pinned",
+            used.algorithm
+        );
+    }
+    let algorithms = algorithms.join(",");
     let mut offered: Vec<String> = Vec::new();
-    for attempt in 0..KEYSCAN_ATTEMPTS {
+    let mut reason = String::new();
+    for attempt in 0..FETCH_ATTEMPTS {
         if attempt > 0 {
             std::thread::sleep(pause);
         }
-        let text = shell.keyscan(hostname, port, key_type).context("cannot run ssh-keyscan")?;
-        for key in scanned_keys(&text) {
-            if sha256(&key) == used.fingerprint {
-                return Ok(key);
+        let (output, text) =
+            shell.fetch_host_key(name, &algorithms).with_context(|| format!("cannot run ssh {name}"))?;
+        match learnt_key(&text) {
+            Some((_, key)) if sha256(&key) == used.fingerprint => return Ok(key),
+            Some((_, key)) => {
+                if !offered.contains(&fingerprint(&key)) {
+                    offered.push(fingerprint(&key));
+                }
             }
-            if !offered.contains(&fingerprint(&key)) {
-                offered.push(fingerprint(&key));
-            }
+            None => reason = output.failure_reason(),
         }
     }
-    let scan = format!("ssh-keyscan -t {key_type} -p {port} {hostname}");
     if offered.is_empty() {
         bail!(
-            "{scan} returned no key in {KEYSCAN_ATTEMPTS} attempts, so the key in the host certificate of {name} \
-             cannot be pinned (ssh-keyscan connects directly, without ProxyJump); nothing was pinned"
+            "ssh {name} showed no plain {} host key in {FETCH_ATTEMPTS} attempts ({}), so the key in its host \
+             certificate cannot be pinned; nothing was pinned",
+            used.algorithm,
+            printable(&reason)
         );
     }
     bail!(
-        "{scan} returned {}, not the key in the host certificate ssh {name} used ({}); nothing was pinned",
+        "ssh {name} showed the plain host key {}, not the key in the host certificate it used ({}); nothing \
+         was pinned",
         offered.join(", "),
         used.describe()
     )
-}
-
-/// The `ssh-keyscan -t` name for a key type as ssh's debug log names it.
-fn keyscan_type(algorithm: &str) -> Option<&'static str> {
-    match algorithm {
-        "ssh-ed25519" => Some("ed25519"),
-        "ssh-rsa" => Some("rsa"),
-        "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384" | "ecdsa-sha2-nistp521" => Some("ecdsa"),
-        "sk-ssh-ed25519@openssh.com" => Some("ed25519-sk"),
-        "sk-ecdsa-sha2-nistp256@openssh.com" => Some("ecdsa-sk"),
-        _ => None,
-    }
-}
-
-/// The keys in `ssh-keyscan` output (`host type base64` lines; comments skipped).
-fn scanned_keys(text: &str) -> Vec<ssh_key::PublicKey> {
-    text.lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace().skip(1);
-            let (kind, data) = (fields.next()?, fields.next()?);
-            ssh_key::PublicKey::from_openssh(&format!("{kind} {data}")).ok()
-        })
-        .collect()
 }
 
 /// The configuration with `[server.<name>]` as `server add` would write it, validated
@@ -1305,6 +1855,487 @@ ssh = { keys = "all", confirm = "8h" }
         path
     }
 
+    /// `buildserver`, added with host key 7, then reinstalled: ssh refuses its key, the
+    /// fetch through ssh returns key 8.
+    fn reinstalled(ctx: &Context, dir: &Path, hashed: bool) -> FakeShell {
+        write_config(ctx, CONFIG);
+        server_add_with(
+            ctx,
+            &add_args("buildserver", "build", &binary(dir)),
+            &shell(ctx),
+            &mut Report::default(),
+        )
+        .unwrap();
+        let mut ssh_g = ssh_g(ctx, "buildserver");
+        if hashed {
+            ssh_g.push_str("hashknownhosts yes\n");
+        }
+        FakeShell {
+            host_key: Some(test_key(8)),
+            ssh_g,
+            fetched: std::cell::RefCell::new(vec![format!("buildserver {}\n", test_key(8))]),
+            ..FakeShell::default()
+        }
+        .answer("uname", 0, "Linux x86_64\n")
+        .answer(&format!("{REMOTE_BINARY} --version"), 0, &format!("{}\n", expected_remote_version()))
+        .answer(&format!("{REMOTE_BINARY} setup"), 0, "")
+    }
+
+    fn renew_args(dir: &Path, expect: &[&str]) -> ServerRenewArgs {
+        ServerRenewArgs {
+            name: "buildserver".into(),
+            expect: expect.iter().map(|text| (*text).to_owned()).collect(),
+            remote_binary: Some(binary(dir)),
+        }
+    }
+
+    fn known_hosts_text(ctx: &Context) -> String {
+        std::fs::read_to_string(ctx.paths.home.join(".ssh/known_hosts")).unwrap()
+    }
+
+    fn sha(seed: u8) -> String {
+        sha256(&ssh_key::PublicKey::from_openssh(&test_key(seed)).unwrap())
+    }
+
+    fn renew(
+        ctx: &Context,
+        args: &ServerRenewArgs,
+        shell: &FakeShell,
+        report: &mut Report,
+    ) -> anyhow::Result<()> {
+        server_renew_with(ctx, args, shell, None, report, Duration::ZERO)
+    }
+
+    /// The changed key is shown and replaced only after a yes; then the server is set
+    /// up again.
+    #[test]
+    fn renew_replaces_a_changed_host_key_after_agreement() {
+        let (dir, ctx) = context();
+        let line = |seed: u8| {
+            format!(
+                "buildserver {}",
+                key_line(&ssh_key::PublicKey::from_openssh(&test_key(seed)).unwrap()).unwrap()
+            )
+        };
+
+        // No (the default): nothing changes.
+        let shell = reinstalled(&ctx, dir.path(), false);
+        let before = known_hosts_text(&ctx);
+        let mut questions = Vec::new();
+        let mut ask = |question: &str| {
+            questions.push(question.to_owned());
+            Ok(String::new())
+        };
+        let mut report = Report::default();
+        let error = server_renew_with(
+            &ctx,
+            &renew_args(dir.path(), &[]),
+            &shell,
+            Some(&mut ask),
+            &mut report,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not trusted; nothing was changed"), "{error}");
+        assert_eq!(questions, ["Trust the new host key? [y/N] "]);
+        assert!(
+            report.text.contains(&format!(
+                "buildserver  host key changed\n├─ old     ssh-ed25519 {}   (known_hosts)\n└─ new     ssh-ed25519 {}   (ssh buildserver)\n",
+                sha(7),
+                sha(8)
+            )),
+            "{}",
+            report.text
+        );
+        assert!(report.text.contains("ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"), "{}", report.text);
+        assert!(
+            report.text.contains(
+                "Trusting it\n  removes the entries of buildserver from ~/.ssh/known_hosts (kept as ~/.ssh/known_hosts.old),\n  adds the new key for buildserver to ~/.ssh/known_hosts.\n"
+            ),
+            "{}",
+            report.text
+        );
+        // ssh checks first, then fetches one key, of the type known_hosts lists first.
+        assert_eq!(
+            shell.commands()[..2],
+            [
+                "check-host-key".to_owned(),
+                format!("fetch-host-key {}", DEFAULT_HOST_KEY_ALGORITHMS.join(",")),
+            ]
+        );
+        assert_eq!(known_hosts_text(&ctx), before);
+
+        // Yes: the old entry goes, the new key is added, and the server is set up again.
+        let shell = reinstalled(&ctx, dir.path(), false);
+        let mut ask = |_: &str| Ok("y".to_owned());
+        let mut report = Report::default();
+        server_renew_with(
+            &ctx,
+            &renew_args(dir.path(), &[]),
+            &shell,
+            Some(&mut ask),
+            &mut report,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let text = known_hosts_text(&ctx);
+        assert!(!text.contains(&line(7)) && text.contains(&line(8)), "{text}");
+        assert!(
+            report.text.contains(
+                "✓ known_hosts          ~/.ssh/known_hosts: old entries of buildserver removed (previous file kept as ~/.ssh/known_hosts.old)"
+            ),
+            "{}",
+            report.text
+        );
+        assert!(
+            report.text.contains("~/.ssh/known_hosts: ssh-ed25519 added for buildserver"),
+            "{}",
+            report.text
+        );
+        assert!(shell.commands().contains(&format!("install {REMOTE_BINARY}")), "{:?}", shell.commands());
+        let config = load_config(&ctx).unwrap();
+        assert!(matches!(config.servers["buildserver"].keys, ServerKeys::KnownHost(_)));
+    }
+
+    /// --expect trusts the key without asking if it names it; another fingerprint, or no
+    /// terminal without --expect, changes nothing.
+    #[test]
+    fn renew_with_expect_and_without_a_terminal() {
+        let (dir, ctx) = context();
+        let shell = reinstalled(&ctx, dir.path(), true);
+        let before = known_hosts_text(&ctx);
+        let error = renew(&ctx, &renew_args(dir.path(), &[]), &shell, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains(&format!("--expect {}; nothing was changed", sha(8))), "{error}");
+        let shell = reinstalled(&ctx, dir.path(), true);
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(9)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains("which --expect does not name"), "{error}");
+        assert_eq!(known_hosts_text(&ctx), before);
+
+        // One of several expected fingerprints is enough.
+        let shell = reinstalled(&ctx, dir.path(), true);
+        let mut report = Report::default();
+        renew(&ctx, &renew_args(dir.path(), &[&sha(9), &sha(8)]), &shell, &mut report).unwrap();
+        let added = known_hosts_text(&ctx).lines().last().unwrap().to_owned();
+        assert!(added.starts_with("|1|"), "hashed as HashKnownHosts says: {added}");
+        assert!(report.text.contains("added for buildserver (hashed)"), "{}", report.text);
+        let read = KnownHosts::read(&ctx.paths.home.join(".ssh/known_hosts")).unwrap().unwrap();
+        assert_eq!(
+            known_hosts::host_keys([&read], "buildserver").iter().map(sha256).collect::<Vec<_>>(),
+            [sha(8)]
+        );
+    }
+
+    /// Hashed entries and `[host]:port` names are removed and written as ssh does; with
+    /// `CheckHostIP` the address ssh stored goes along, other lines stay.
+    #[test]
+    fn renew_handles_hashed_entries_ports_and_addresses() {
+        let (dir, ctx) = context();
+        let mut shell = reinstalled(&ctx, dir.path(), true);
+        shell.ssh_g.push_str("port 2222\n");
+        let name = "[buildserver]:2222";
+        let path = ctx.paths.home.join(".ssh/known_hosts");
+        let salt = [3u8; 20];
+        std::fs::write(
+            &path,
+            format!(
+                "{} {}\n[10.0.0.1]:2222 {}\nother {}\n",
+                known_hosts::hashed_name(name, &salt),
+                test_key(7),
+                test_key(7),
+                test_key(5)
+            ),
+        )
+        .unwrap();
+        *shell.fetched.borrow_mut() = vec![format!("{name},[10.0.0.1]:2222 {}\n", test_key(8))];
+        let original = std::fs::read_to_string(&path).unwrap();
+        let mut report = Report::default();
+        renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut report).unwrap();
+        let read = KnownHosts::read(&path).unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(ctx.paths.home.join(".ssh/known_hosts.old")).unwrap(), original);
+        for lookup in [name, "[10.0.0.1]:2222"] {
+            assert_eq!(
+                known_hosts::host_keys([&read], lookup).iter().map(sha256).collect::<Vec<_>>(),
+                [sha(8)],
+                "{lookup}"
+            );
+        }
+        assert_eq!(known_hosts::host_keys([&read], "other").iter().map(sha256).collect::<Vec<_>>(), [sha(5)]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().filter(|line| line.starts_with("|1|")).count(), 2, "{text}");
+        // ssh-keygen -R ran once per name; .old is the file as it was before both.
+        let old = std::fs::read_to_string(ctx.paths.home.join(".ssh/known_hosts.old")).unwrap();
+        assert!(old.contains(&test_key(7)) && old.contains("[10.0.0.1]:2222"), "{old}");
+        assert!(
+            report.text.contains(&format!("old entries of {name}, [10.0.0.1]:2222 removed")),
+            "{}",
+            report.text
+        );
+    }
+
+    /// A key ssh trusts: known_hosts is left alone, the server is set up again; --expect
+    /// must name that key.
+    #[test]
+    fn renew_with_a_trusted_key_only_sets_up_again() {
+        let (dir, ctx) = context();
+        write_config(&ctx, CONFIG);
+        let shell = shell(&ctx);
+        server_add_with(
+            &ctx,
+            &add_args("buildserver", "build", &binary(dir.path())),
+            &shell,
+            &mut Report::default(),
+        )
+        .unwrap();
+        let shell = FakeShell {
+            check_verified: found_in_known_hosts(&ctx, false),
+            ..shell_for(&ctx, "buildserver", 7)
+        };
+        let mut report = Report::default();
+        renew(&ctx, &renew_args(dir.path(), &[]), &shell, &mut report).unwrap();
+        assert!(
+            report.text.contains(&format!("buildserver: unchanged, ssh trusts ssh-ed25519 {}", sha(7))),
+            "{}",
+            report.text
+        );
+        assert!(
+            !shell
+                .commands()
+                .iter()
+                .any(|command| command.starts_with("ssh-keygen") || command.starts_with("fetch")),
+            "{:?}",
+            shell.commands()
+        );
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains("which --expect does not name"), "{error}");
+        let error = renew(
+            &ctx,
+            &ServerRenewArgs { name: "nope".into(), ..renew_args(dir.path(), &[]) },
+            &shell,
+            &mut Report::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no [server.nope]"), "{error}");
+
+        // A server ssh cannot reach.
+        let shell = FakeShell { host_key: None, ..shell_for(&ctx, "buildserver", 7) };
+        let error = renew(&ctx, &renew_args(dir.path(), &[]), &shell, &mut Report::default()).unwrap_err();
+        assert_eq!(error.to_string(), "cannot reach buildserver: Connection refused; nothing was changed");
+    }
+
+    /// A pinned server whose pins do not hold the key ssh trusts is pinned again only
+    /// after the user agreed, also when known_hosts is fine.
+    #[test]
+    fn renew_replaces_pinned_keys_only_after_agreement() {
+        let (dir, ctx) = context();
+        write_config(&ctx, CONFIG);
+        let mut args = add_args("buildserver", "build", &binary(dir.path()));
+        args.pin = true;
+        let mut shell = shell(&ctx);
+        shell.host_key_verified = found_in_known_hosts(&ctx, false);
+        server_add_with(&ctx, &args, &shell, &mut Report::default()).unwrap();
+        // ssh trusts the pinned key 7, and known_hosts lists key 9 too: the pins stay as
+        // they are, nobody is asked.
+        let pins = std::fs::read_to_string(&ctx.config_path).unwrap();
+        std::fs::write(ctx.paths.home.join(".ssh/known_hosts2"), format!("buildserver {}\n", test_key(9)))
+            .unwrap();
+        let mut shell = shell_for(&ctx, "buildserver", 7);
+        shell.host_key_verified = found_in_known_hosts(&ctx, false);
+        shell.check_verified = found_in_known_hosts(&ctx, false);
+        renew(&ctx, &renew_args(dir.path(), &[]), &shell, &mut Report::default()).unwrap();
+        assert_eq!(pins, std::fs::read_to_string(&ctx.config_path).unwrap());
+
+        // The server got key 8, which known_hosts already lists (key 9 still in the
+        // second file).
+        let mut shell = shell_for(&ctx, "buildserver", 8);
+        shell.host_key_verified = found_in_known_hosts(&ctx, false);
+        shell.check_verified = found_in_known_hosts(&ctx, false);
+        let before = std::fs::read_to_string(&ctx.config_path).unwrap();
+        let mut report = Report::default();
+        let error = renew(&ctx, &renew_args(dir.path(), &[]), &shell, &mut report).unwrap_err();
+        assert!(error.to_string().contains("--expect"), "{error}");
+        assert!(report.text.contains("buildserver  pinned host keys differ\n"), "{}", report.text);
+        assert!(
+            report.text.contains(&format!(
+                "pinned  in the configuration, replaced by the new key\n   └─ ssh-ed25519 {}",
+                sha(7)
+            )),
+            "{}",
+            report.text
+        );
+        assert_eq!(before, std::fs::read_to_string(&ctx.config_path).unwrap());
+
+        let mut questions = String::new();
+        let mut ask = |question: &str| {
+            questions.push_str(question);
+            Ok("yes".to_owned())
+        };
+        let mut report = Report::default();
+        server_renew_with(
+            &ctx,
+            &renew_args(dir.path(), &[]),
+            &shell,
+            Some(&mut ask),
+            &mut report,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(report.text.contains("buildserver is pinned: its pinned keys in"), "{}", report.text);
+        // Pinned to the agreed key alone, not to key 9 that known_hosts lists as well.
+        let text = std::fs::read_to_string(&ctx.config_path).unwrap();
+        assert!(text.contains(&format!("host_keys = [\"{}\"]", test_key(8))), "{text}");
+        assert!(!shell.commands().iter().any(|command| command.starts_with("ssh-keygen")));
+    }
+
+    /// Nothing changes for a revoked key, a known_hosts that is a symbolic link or none
+    /// of the user's.
+    #[test]
+    fn renew_refuses_revoked_keys_links_and_no_known_hosts() {
+        let (dir, ctx) = context();
+        let path = ctx.paths.home.join(".ssh/known_hosts");
+        let shell = reinstalled(&ctx, dir.path(), false);
+        let text = known_hosts_text(&ctx);
+        std::fs::write(&path, format!("{text}@revoked * {}\n", test_key(8))).unwrap();
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains("which known_hosts marks @revoked"), "{error}");
+        std::fs::write(&path, text).unwrap();
+
+        let shell = reinstalled(&ctx, dir.path(), false);
+        let managed = dir.path().join("managed_known_hosts");
+        std::fs::rename(&path, &managed).unwrap();
+        std::os::unix::fs::symlink(&managed, &path).unwrap();
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains("is a symbolic link"), "{error}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert!(!shell.commands().iter().any(|command| command.starts_with("ssh-keygen")));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&managed, &path).unwrap();
+
+        let mut shell = reinstalled(&ctx, dir.path(), false);
+        shell.ssh_g = shell.ssh_g.replace(
+            &format!(
+                "userknownhostsfile {0}/.ssh/known_hosts {0}/.ssh/known_hosts2",
+                ctx.paths.home.display()
+            ),
+            "userknownhostsfile /dev/null",
+        );
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains("ssh keeps no known_hosts file of yours"), "{error}");
+    }
+
+    /// Nothing changes when ssh-keygen -R would take a wildcard line along, when ssh
+    /// stored the key under another name, or when ssh accepts host certificates only;
+    /// other names on a line are named in the question, and a failure after known_hosts
+    /// changed says so.
+    #[test]
+    fn renew_refuses_patterns_other_names_and_certificates_only() {
+        let (dir, ctx) = context();
+        let path = ctx.paths.home.join(".ssh/known_hosts");
+        let shell = reinstalled(&ctx, dir.path(), false);
+        let text = known_hosts_text(&ctx);
+        std::fs::write(&path, format!("{text}build* {}\n", test_key(5))).unwrap();
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains("~/.ssh/known_hosts:2 lists the pattern build*"), "{error}");
+        assert!(!shell.commands().iter().any(|command| command.starts_with("ssh-keygen")));
+        std::fs::write(&path, &text).unwrap();
+
+        let shell = reinstalled(&ctx, dir.path(), false);
+        *shell.fetched.borrow_mut() = vec![format!("buildserver.example.com {}\n", test_key(8))];
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("stored the host key under buildserver.example.com, not under buildserver"),
+            "{error}"
+        );
+
+        let mut shell = reinstalled(&ctx, dir.path(), false);
+        shell.ssh_g.push_str("hostkeyalgorithms ssh-ed25519-cert-v01@openssh.com\n");
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(error.to_string().contains("accepts only host certificates"), "{error}");
+        assert_eq!(known_hosts_text(&ctx), text);
+
+        // An alias on the line goes with it, and the question says so.
+        std::fs::write(&path, text.replace("buildserver ", "buildserver,build ")).unwrap();
+        let shell = reinstalled(&ctx, dir.path(), false);
+        std::fs::write(&path, text.replace("buildserver ", "buildserver,build ")).unwrap();
+        let mut ask = |_: &str| Ok("n".to_owned());
+        let mut report = Report::default();
+        server_renew_with(
+            &ctx,
+            &renew_args(dir.path(), &[]),
+            &shell,
+            Some(&mut ask),
+            &mut report,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert!(
+            report.text.contains(
+                "removes the entries of buildserver and, on the same lines, of build from ~/.ssh/known_hosts"
+            ),
+            "{}",
+            report.text
+        );
+
+        // Setting up fails after known_hosts changed: the error says known_hosts changed.
+        let mut shell = reinstalled(&ctx, dir.path(), false);
+        shell.answers.retain(|(prefix, _)| prefix != "uname");
+        let error =
+            renew(&ctx, &renew_args(dir.path(), &[&sha(8)]), &shell, &mut Report::default()).unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .starts_with("known_hosts was updated as shown, but setting buildserver up again failed"),
+            "{error:#}"
+        );
+    }
+
+    /// A missing ~/.ssh is created as ssh creates it, mode 0700.
+    #[test]
+    fn new_known_hosts_directory_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("home/.ssh/known_hosts");
+        append_lines(&target, "a b c\n").unwrap();
+        let mode = std::fs::metadata(target.parent().unwrap()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// The fetch asks for plain keys only, those of known types first; the key file ssh
+    /// wrote is read with every name of that key.
+    #[test]
+    fn fetches_plain_keys_of_known_types_first() {
+        let ssh = SshTarget::parse(
+            "hostkeyalgorithms ssh-ed25519-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256\n",
+        );
+        assert_eq!(
+            fetch_algorithms(&ssh, |_| false),
+            "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256"
+        );
+        assert_eq!(
+            fetch_algorithms(&ssh, |key_type| key_type == "ssh-rsa"),
+            "rsa-sha2-512,rsa-sha2-256,ssh-ed25519,ecdsa-sha2-nistp256"
+        );
+        let (names, key) = learnt_key(&format!(
+            "# comment\nHost,10.0.0.1 {}\nhost {}\nother {}\n",
+            test_key(8),
+            test_key(8),
+            test_key(9)
+        ))
+        .unwrap();
+        assert_eq!(names, ["host", "10.0.0.1"]);
+        assert_eq!(sha256(&key), sha(8));
+        assert!(learnt_key("").is_none());
+    }
+
     #[test]
     fn add_follows_known_hosts_installs_sets_up_and_keeps_comments() {
         let (dir, ctx) = context();
@@ -1314,7 +2345,7 @@ ssh = { keys = "all", confirm = "8h" }
         server_add_with(&ctx, &add_args("buildserver", "build", &binary(dir.path())), &shell, &mut report)
             .unwrap();
 
-        // ssh -G once; no ssh-keyscan, nothing but the steps.
+        // ssh -G once; no key fetched, nothing but the steps.
         assert_eq!(shell.ssh_g_runs.get(), 1);
         assert_eq!(
             shell.commands(),
@@ -1726,7 +2757,7 @@ ssh = { keys = "all", confirm = "8h" }
         let refused = |shell: &FakeShell| {
             let message = format!(
                 "{:#}",
-                add_with(&ctx, &args, shell, &mut Report::default(), Duration::ZERO).unwrap_err()
+                add_with(&ctx, &args, shell, &mut Report::default(), Duration::ZERO, None).unwrap_err()
             );
             assert!(
                 message.starts_with("ssh did not verify the host key of box (ssh-ed25519 SHA256:"),
@@ -1761,21 +2792,21 @@ ssh = { keys = "all", confirm = "8h" }
         shell.host_certificate = true;
         shell.ssh_g = ssh_g(&ctx, "box.example.com");
         refused(&shell);
-        assert!(!shell.commands().iter().any(|command| command.starts_with("ssh-keyscan")));
+        assert!(!shell.commands().iter().any(|command| command.starts_with("fetch-host-key")));
 
         // A certificate whose CA ssh did not know, while known_hosts vouches for the
         // plain key through a pattern: the plain key is pinned, nothing is scanned.
         std::fs::write(&path, format!("*.example.com {}\n", test_key(6))).unwrap();
         shell.host_key_verified = found_in_known_hosts(&ctx, false);
         let mut report = Report::default();
-        add_with(&ctx, &args, &shell, &mut report, Duration::ZERO).unwrap();
-        assert!(!shell.commands().iter().any(|command| command.starts_with("ssh-keyscan")));
+        add_with(&ctx, &args, &shell, &mut report, Duration::ZERO, None).unwrap();
+        assert!(!shell.commands().iter().any(|command| command.starts_with("fetch-host-key")));
         let text = std::fs::read_to_string(&ctx.config_path).unwrap();
         assert!(text.contains(&format!("[server.box]\nhost_keys = [\"{}\"]\n", test_key(6))), "{text}");
     }
 
     /// A host that shows a host certificate signed by a trusted CA: --pin pins the key in
-    /// the certificate, taken from ssh-keyscan and checked against ssh's fingerprint.
+    /// the certificate, fetched through ssh and checked against ssh's fingerprint.
     #[test]
     fn add_pins_the_key_in_a_host_certificate() {
         let (dir, ctx) = context();
@@ -1793,7 +2824,7 @@ ssh = { keys = "all", confirm = "8h" }
         };
         let mut args = add_args("box", "dev", &binary(dir.path()));
         let add = |shell: &FakeShell, args: &ServerAddArgs, report: &mut Report| {
-            add_with(&ctx, args, shell, report, Duration::ZERO)
+            add_with(&ctx, args, shell, report, Duration::ZERO, None)
         };
 
         let shell = cert_shell();
@@ -1804,25 +2835,22 @@ ssh = { keys = "all", confirm = "8h" }
         );
         assert!(message.contains("Run this again with --pin"), "{message}");
 
-        // The first scan comes back empty (PerSourcePenalties), the second has the key.
+        // The first fetch comes back empty (PerSourcePenalties), the second has the key.
         args.pin = true;
         let shell = cert_shell();
-        *shell.keyscans.borrow_mut() = vec![
-            String::new(),
-            format!("# box.example.com:22 SSH-2.0-OpenSSH_10.2\nbox.example.com {}\n", test_key(6)),
-        ];
+        *shell.fetched.borrow_mut() = vec![String::new(), format!("box.example.com {}\n", test_key(6))];
         let mut report = Report::default();
         add(&shell, &args, &mut report).unwrap();
-        let scans: Vec<String> =
-            shell.commands().into_iter().filter(|command| command.starts_with("ssh-keyscan")).collect();
-        assert_eq!(scans, ["ssh-keyscan -t ed25519 -p 22"; 2]);
+        let fetches: Vec<String> =
+            shell.commands().into_iter().filter(|command| command.starts_with("fetch-host-key")).collect();
+        assert_eq!(fetches, ["fetch-host-key ssh-ed25519"; 2]);
         assert!(
             report.lines[0].detail.ends_with("(used by ssh, host certificate)"),
             "{}",
             report.lines[0].detail
         );
         let line = report.lines.iter().find(|line| line.label == "host keys pinned").unwrap();
-        assert_eq!(line.detail, "ssh-ed25519 (the key in the host certificate, checked with ssh-keyscan)");
+        assert_eq!(line.detail, "ssh-ed25519 (the key in the host certificate, fetched through ssh)");
         let text = std::fs::read_to_string(&ctx.config_path).unwrap();
         assert!(text.contains(&format!("[server.box]\nhost_keys = [\"{}\"]\n", test_key(6))), "{text}");
 
@@ -1831,7 +2859,7 @@ ssh = { keys = "all", confirm = "8h" }
         let shell = cert_shell();
         let mut report = Report::default();
         add(&shell, &args, &mut report).unwrap();
-        assert!(!shell.commands().iter().any(|command| command.starts_with("ssh-keyscan")));
+        assert!(!shell.commands().iter().any(|command| command.starts_with("fetch-host-key")));
         let line = report.lines.iter().find(|line| line.label == "host keys pinned").unwrap();
         assert_eq!((line.status, line.hint.as_deref()), (Status::Ok, None));
         assert!(line.detail.starts_with("ssh-ed25519 (unchanged"), "{}", line.detail);
@@ -1844,18 +2872,20 @@ ssh = { keys = "all", confirm = "8h" }
         assert!(!shell.commands().iter().any(|command| command.starts_with("install")));
         args.pin = true;
 
-        // A scan with another key is never pinned; no answer at all neither.
+        // Another key is never pinned; no key at all neither.
         let shell = cert_shell();
-        *shell.keyscans.borrow_mut() = vec![format!("box.example.com {}\n", test_key(8)); 3];
+        *shell.fetched.borrow_mut() = vec![format!("box.example.com {}\n", test_key(8)); 3];
+        let message = format!("{:#}", add(&shell, &args, &mut Report::default()).unwrap_err());
+        assert!(message.starts_with("ssh box showed the plain host key ssh-ed25519 SHA256:"), "{message}");
+        assert!(message.contains("not the key in the host certificate it used"), "{message}");
+        let shell = cert_shell();
         let message = format!("{:#}", add(&shell, &args, &mut Report::default()).unwrap_err());
         assert!(
-            message.starts_with("ssh-keyscan -t ed25519 -p 22 box.example.com returned ssh-ed25519 SHA256:"),
+            message.contains(
+                "showed no plain ssh-ed25519 host key in 3 attempts (no matching host key type found)"
+            ),
             "{message}"
         );
-        assert!(message.contains("not the key in the host certificate ssh box used"), "{message}");
-        let shell = cert_shell();
-        let message = format!("{:#}", add(&shell, &args, &mut Report::default()).unwrap_err());
-        assert!(message.contains("returned no key in 3 attempts"), "{message}");
         assert!(text == std::fs::read_to_string(&ctx.config_path).unwrap());
 
         // A certificate whose key known_hosts also lists under the exact name: followed.
@@ -1866,7 +2896,7 @@ ssh = { keys = "all", confirm = "8h" }
         assert!(
             std::fs::read_to_string(&ctx.config_path).unwrap().contains("known_host = \"box.example.com\"")
         );
-        assert!(!shell.commands().iter().any(|command| command.starts_with("ssh-keyscan")));
+        assert!(!shell.commands().iter().any(|command| command.starts_with("fetch-host-key")));
     }
 
     /// An unreadable known_hosts file is skipped with a warning, as ssh skips it.

@@ -61,6 +61,11 @@ The release workflow publishes the section of the tagged version as the release 
   launchd log file on macOS); what servers used stays in `ctl log`.
 - `ctl agent detect` and `ctl source detect` find ssh agents and gh accounts that are
   not configured yet and add those you accept, as `init` does for a new file.
+- `ctl server renew NAME` sets up a reinstalled server again: if ssh refuses its host
+  key, it fetches the new one through ssh (`ProxyJump` applies), shows it next to the
+  old entries, replaces them in your known_hosts once you agree (`[y/N]`) or
+  `--expect SHA256:…` names it, and installs `credential-bridge-remote` and the git
+  setup as `server add` does. Pinned keys are replaced only with the same agreement.
 
 ### Changed
 
@@ -99,6 +104,8 @@ The release workflow publishes the section of the tagged version as the release 
   `github.example.com@octocat`), so a name says which account it is and stays the same
   whichever account gh has active. Source names may contain `@` for that. Several
   sources for the same account stay possible, e.g. one that asks every time.
+- `ctl server add --pin` fetches the key in a host certificate through ssh instead of
+  `ssh-keyscan`, so it works behind `ProxyJump` too.
 
 ### Removed
 

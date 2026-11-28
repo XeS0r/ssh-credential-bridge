@@ -39,6 +39,15 @@ use sha1::Sha1;
 pub const DEFAULT_FILES: [&str; 4] =
     ["~/.ssh/known_hosts", "~/.ssh/known_hosts2", "/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"];
 
+/// `|1|salt|hash` for `name`, as ssh writes a host name with `HashKnownHosts yes`
+/// (`salt`: 20 random bytes).
+pub fn hashed_name(name: &str, salt: &[u8]) -> String {
+    let mut mac = Hmac::<Sha1>::new_from_slice(salt).expect("HMAC takes a key of any length");
+    mac.update(name.as_bytes());
+    let hash = mac.finalize().into_bytes();
+    format!("|1|{}|{}", Base64::encode_string(salt), Base64::encode_string(&hash))
+}
+
 /// [`DEFAULT_FILES`] with `~/` replaced by `home`.
 pub fn default_files(home: &Path) -> Vec<PathBuf> {
     DEFAULT_FILES.iter().map(|file| crate::paths::expand_home(home, Path::new(file))).collect()
@@ -181,6 +190,83 @@ fn revoked_in(files: &[&KnownHosts], key: &ssh_key::PublicKey) -> bool {
     files.iter().flat_map(|file| &file.revoked).any(|revoked| revoked.key_data() == key.key_data())
 }
 
+/// What `ssh-keygen -R name` does with one known_hosts line: OpenSSH matches the
+/// line's host field as ssh does (`match_hostname`: hashed names, plain names and
+/// wildcard patterns, ASCII case ignored, a matching negated pattern excludes the line)
+/// and removes every matching line whole; marker lines (`@cert-authority`, `@revoked`),
+/// comments and blank lines stay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// The line stays.
+    Kept,
+    /// The line goes; it names `name` exactly (plain or hashed), with `others`, the other
+    /// names of its list, going with it.
+    Exact {
+        /// The other names and patterns on the line.
+        others: Vec<String>,
+    },
+    /// The line goes because this wildcard pattern matches `name`: it may serve other
+    /// hosts too.
+    Pattern(String),
+}
+
+/// [`Removal`] of `line` for `name` (lowercase).
+pub fn removal(line: &str, name: &str) -> Removal {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+        return Removal::Kept;
+    }
+    let Some(field) = line.split_whitespace().next() else { return Removal::Kept };
+    if field.starts_with("|1|") {
+        return match Hosts::parse(field) {
+            Some(hosts) if hosts.matches(name) => Removal::Exact { others: Vec::new() },
+            _ => Removal::Kept,
+        };
+    }
+    let patterns: Vec<&str> = field.split(',').filter(|pattern| !pattern.is_empty()).collect();
+    if patterns
+        .iter()
+        .any(|pattern| pattern.strip_prefix('!').is_some_and(|negated| glob_matches(negated, name)))
+    {
+        return Removal::Kept;
+    }
+    if let Some(pattern) =
+        patterns.iter().find(|pattern| pattern.contains(['*', '?']) && glob_matches(pattern, name))
+    {
+        return Removal::Pattern((*pattern).to_owned());
+    }
+    if patterns.iter().any(|pattern| pattern.eq_ignore_ascii_case(name)) {
+        let others = patterns
+            .iter()
+            .filter(|pattern| !pattern.eq_ignore_ascii_case(name))
+            .map(|pattern| (*pattern).to_owned());
+        return Removal::Exact { others: others.collect() };
+    }
+    Removal::Kept
+}
+
+/// Whether the wildcard pattern (`*` any run, `?` one character) matches `name`, ASCII
+/// case ignored, as OpenSSH's `match_pattern`.
+fn glob_matches(pattern: &str, name: &str) -> bool {
+    fn go(pattern: &[u8], name: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some((b'*', rest)) => (0..=name.len()).any(|skip| go(rest, &name[skip..])),
+            Some((b'?', rest)) => !name.is_empty() && go(rest, &name[1..]),
+            Some((c, rest)) => {
+                name.first().is_some_and(|n| n.eq_ignore_ascii_case(c)) && go(rest, &name[1..])
+            }
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
+}
+
+/// Whether `key` is marked `@revoked` in any of `files`.
+pub fn is_revoked<'a>(files: impl IntoIterator<Item = &'a KnownHosts>, key: &ssh_key::PublicKey) -> bool {
+    let files: Vec<&KnownHosts> = files.into_iter().collect();
+    revoked_in(&files, key)
+}
+
 /// The host keys `files` list for exactly `name` (lowercase, as ssh looks it up), in
 /// file and line order without duplicates, leaving out every key revoked in any of
 /// them.
@@ -252,10 +338,7 @@ mod tests {
 
     /// `|1|salt|hash` for `name`, as `ssh-keygen -H` writes it.
     fn hashed(name: &str, salt: &[u8]) -> String {
-        let mut mac = Hmac::<Sha1>::new_from_slice(salt).unwrap();
-        mac.update(name.as_bytes());
-        let hash = mac.finalize().into_bytes();
-        format!("|1|{}|{}", Base64::encode_string(salt), Base64::encode_string(&hash))
+        hashed_name(name, salt)
     }
 
     fn lines(keys: &[ssh_key::PublicKey]) -> Vec<String> {
@@ -320,6 +403,32 @@ mod tests {
         assert_eq!(lines(&host_keys([&user, &global], "build")), [key(1)]);
         let same = KnownHosts::parse(&format!("build {}\n@revoked build {}\n", key(1), key(1)));
         assert!(host_keys([&same], "build").is_empty());
+    }
+
+    /// What `ssh-keygen -R` removes, as OpenSSH 10.2 does.
+    #[test]
+    fn removal_follows_ssh_keygen() {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let line = |hosts: &str| format!("{hosts} {key}");
+        let name = "host.example.com";
+        assert_eq!(removal(&line("Host.Example.com"), name), Removal::Exact { others: vec![] });
+        assert_eq!(
+            removal(&line("host.example.com,10.0.0.1"), name),
+            Removal::Exact { others: vec!["10.0.0.1".into()] }
+        );
+        assert_eq!(removal(&line("*.example.com"), name), Removal::Pattern("*.example.com".into()));
+        assert_eq!(removal(&line("h?st.example.com"), name), Removal::Pattern("h?st.example.com".into()));
+        assert_eq!(removal(&line("*.example.com,!host.example.com"), name), Removal::Kept);
+        assert_eq!(removal(&line("other.example.com"), name), Removal::Kept);
+        assert_eq!(removal(&format!("@cert-authority *.example.com {key}"), name), Removal::Kept);
+        assert_eq!(removal("# host.example.com", name), Removal::Kept);
+        let hashed = hashed_name(name, &[7; 20]);
+        assert_eq!(removal(&line(&hashed), name), Removal::Exact { others: vec![] });
+        assert_eq!(removal(&line(&hashed), "other"), Removal::Kept);
+        assert_eq!(
+            removal(&line("[host.example.com]:2222"), "[host.example.com]:2222"),
+            Removal::Exact { others: vec![] }
+        );
     }
 
     #[test]

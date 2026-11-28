@@ -97,6 +97,11 @@ pub enum ServerCommand {
     Show(ServerNameArg),
     /// Change the profile of a server.
     Set(ServerSetArgs),
+    /// Trust a server's new host key after it was reinstalled: if ssh refuses it, fetch it
+    /// through ssh (ProxyJump applies), show it next to the old entries and replace them in
+    /// your known_hosts once you agree (or --expect names it), then set the server up again
+    /// as server add does. A pinned server's pins are replaced only with your agreement.
+    Renew(ServerRenewArgs),
     /// Remove the entry; with --remote also uninstall on the server first.
     Remove(ServerRemoveArgs),
     /// Uninstall credential-bridge-remote and its git config on a server over ssh;
@@ -109,6 +114,22 @@ pub enum ServerCommand {
     /// Resolve a token as if the server asked for the URL; prints the rule and source,
     /// never the token.
     Token(ServerTokenArgs),
+}
+
+/// Arguments of `server renew`.
+#[derive(Debug, Clone, Args)]
+pub struct ServerRenewArgs {
+    /// The `[server.*]` name.
+    pub name: String,
+    /// The fingerprint (`SHA256:…`) of the new host key as the server shows it, e.g. on
+    /// its console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`): the key is
+    /// trusted without asking only if named here. Needed without a terminal.
+    #[arg(long, value_name = "FINGERPRINT", value_delimiter = ',')]
+    pub expect: Vec<String>,
+    /// The credential-bridge-remote binary to install (default: the bundled one for the
+    /// server's architecture).
+    #[arg(long, value_name = "PATH")]
+    pub remote_binary: Option<PathBuf>,
 }
 
 /// Arguments of `server set`.
@@ -1416,6 +1437,8 @@ mod tests {
             &["check", "--all"],
             &["check", "buildserver", "devbox"],
             &["server", "add", "devbox", "--profile", "dev", "--pin"],
+            &["server", "renew", "devbox"],
+            &["server", "renew", "devbox", "--expect", "SHA256:a,SHA256:b"],
             &["server", "keys"],
             &["vault", "unlock", "keepassxc", "--ttl", "1h30m", "--password-stdin"],
             &["log", "-n", "10", "--json"],

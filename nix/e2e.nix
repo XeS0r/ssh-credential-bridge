@@ -746,6 +746,35 @@ pkgs.testers.runNixOSTest {
         refute("[server.hop]", alice("cat ~/.config/credential-bridge/config.toml"))
         expect("gone", on("hop", "test -e .local/bin/credential-bridge-remote || echo gone"))
 
+    with subtest("server renew after a reinstall, behind a jump host: new host key, nothing left on the server"):
+        sshd_key("rm -f /etc/ssh/ssh_host_ecdsa_key /etc/ssh/ssh_host_ecdsa_key.pub && ssh-keygen -q -t ecdsa -N ''' -f /etc/ssh/ssh_host_ecdsa_key")
+        remote.succeed("rm -f /home/bob/.local/bin/credential-bridge-remote")
+        new_key = remote.succeed("ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub | cut -d' ' -f2").strip()
+        # remote is reached through hop now (hop, unregistered since, with the upstream
+        # agent): renew must take ssh's way, not connect directly.
+        alice("printf 'Host hop\\n  IdentityAgent ~/agents/main.sock\\nHost remote\\n  ProxyJump hop\\n' | cat - ~/.ssh/config > ~/ssh-config.new && mv ~/ssh-config.new ~/.ssh/config")
+        hop_ips = client.succeed("grep -w hop /etc/hosts | cut -d' ' -f1").split()
+        expect("REMOTE HOST IDENTIFICATION HAS CHANGED", alice_out("ssh -o BatchMode=yes remote true"))
+        # Without a terminal the new key needs --expect; nothing changes before.
+        before = alice("cat ~/.ssh/known_hosts")
+        out = alice_out("credential-bridge-ctl server renew remote")
+        expect("remote  host key changed", out)
+        expect(f"new     ecdsa-sha2-nistp256 {new_key}   (ssh remote)", out)
+        expect(f"--expect {new_key}; nothing was changed", out)
+        assert before == alice("cat ~/.ssh/known_hosts"), "known_hosts changed without agreement"
+        out = alice(f"credential-bridge-ctl server renew remote --expect {new_key} 2>&1")
+        expect("old entries of remote removed (previous file kept as ~/.ssh/known_hosts.old)", out)
+        expect("ecdsa-sha2-nistp256 added for remote", out)
+        expect("✓ remote installed", out)
+        expect("✓ probe                the daemon recognises remote (profile work)", out)
+        expect("password=${token}", on("remote", FILL.format("team/repo.git")))
+        journal = remote.succeed("journalctl -u sshd.service --no-pager")
+        assert any(f"from {ip} " in journal for ip in hop_ips), f"no connection from hop {hop_ips}:\n{journal}"
+        # Once more: ssh trusts the key, known_hosts stays as it is.
+        out = alice("credential-bridge-ctl server renew remote 2>&1")
+        expect(f"remote: unchanged, ssh trusts ecdsa-sha2-nistp256 {new_key}", out)
+        alice("sed -i 1,4d ~/.ssh/config")
+
     with subtest("service uninstall"):
         alice("credential-bridge-ctl service uninstall")
         alice("credential-bridge-ctl service alive", ok=False)

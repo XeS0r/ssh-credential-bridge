@@ -52,8 +52,8 @@ pub use init::init;
 pub use log::{format_event, log};
 pub use profile::profile;
 pub use server::{
-    server_add, server_add_with, server_list, server_remove, server_remove_with, server_set, server_show,
-    server_uninstall, server_uninstall_with, ssh_config,
+    server_add, server_add_with, server_list, server_remove, server_remove_with, server_renew, server_set,
+    server_show, server_uninstall, server_uninstall_with, ssh_config,
 };
 pub use service::{service, service_spec, service_status};
 pub use settings::{daemon_set, gpg_remove, gpg_set};
@@ -105,6 +105,7 @@ fn dispatch(ctx: &Context, command: Command) -> anyhow::Result<ExitCode> {
     let done = |result: anyhow::Result<()>| result.map(|()| ExitCode::SUCCESS);
     match command {
         Command::Server(ServerCommand::Add(args)) => done(server_add(ctx, &args)),
+        Command::Server(ServerCommand::Renew(args)) => done(server_renew(ctx, &args)),
         Command::Server(ServerCommand::List) => done(server_list(ctx)),
         Command::Server(ServerCommand::Show(args)) => done(server_show(ctx, &args)),
         Command::Server(ServerCommand::Set(args)) => done(server_set(ctx, &args, &mut Report::printing())),
@@ -358,8 +359,12 @@ pub(crate) mod test_support {
         pub host_certificate: bool,
         /// Where ssh "found" the key or the CA in known_hosts.
         pub host_key_verified: Option<KnownHostsMatch>,
-        /// What each `keyscan` call returns, in order (then nothing).
-        pub keyscans: RefCell<Vec<String>>,
+        /// What `check_host_key` reports: whether and where known_hosts vouched for
+        /// `host_key` (`None`: ssh refused it as unknown or changed).
+        pub check_verified: Option<KnownHostsMatch>,
+        /// The known_hosts file each `fetch_host_key` call returns, in order (then an
+        /// empty one).
+        pub fetched: RefCell<Vec<String>>,
         /// The audit log and the lines "the daemon" appends to it when `probe` runs
         /// (once).
         pub probe_events: RefCell<Option<(PathBuf, Vec<String>)>>,
@@ -445,12 +450,52 @@ pub(crate) mod test_support {
             Ok(self.ssh_g.clone())
         }
 
-        fn keyscan(&self, hostname: &str, port: u16, key_type: &str) -> io::Result<String> {
+        /// Records the call and drops the lines for `name` (hashed, plain or by
+        /// pattern), as `ssh-keygen -R` does, keeping the file as it was as `<file>.old`.
+        fn forget_host(&self, file: &Path, name: &str) -> io::Result<()> {
             self.calls
                 .borrow_mut()
-                .push((hostname.to_owned(), format!("ssh-keyscan -t {key_type} -p {port}")));
-            let mut answers = self.keyscans.borrow_mut();
-            Ok(if answers.is_empty() { String::new() } else { answers.remove(0) })
+                .push((String::new(), format!("ssh-keygen -R {name} -f {}", file.display())));
+            let text = std::fs::read_to_string(file)?;
+            let kept: String = text
+                .lines()
+                .filter(|line| {
+                    credential_bridge_config::known_hosts::removal(line, name)
+                        == credential_bridge_config::known_hosts::Removal::Kept
+                })
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let mut old = file.as_os_str().to_owned();
+            old.push(".old");
+            std::fs::write(old, &text)?;
+            std::fs::write(file, kept)
+        }
+
+        fn check_host_key(&self, host: &str) -> io::Result<(RemoteOutput, Option<UsedHostKey>)> {
+            self.calls.borrow_mut().push((host.to_owned(), "check-host-key".to_owned()));
+            let used = self.host_key.as_deref().map(|line| {
+                let key = ssh_key::PublicKey::from_openssh(line).unwrap();
+                UsedHostKey {
+                    algorithm: key.algorithm().to_string(),
+                    fingerprint: key.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+                    certificate: self.host_certificate,
+                    verified: self.check_verified.clone(),
+                }
+            });
+            let stderr = if used.is_some() { "Permission denied (publickey)." } else { "Connection refused" };
+            Ok((RemoteOutput { status: Some(255), stdout: String::new(), stderr: stderr.into() }, used))
+        }
+
+        fn fetch_host_key(&self, host: &str, algorithms: &str) -> io::Result<(RemoteOutput, String)> {
+            self.calls.borrow_mut().push((host.to_owned(), format!("fetch-host-key {algorithms}")));
+            let mut answers = self.fetched.borrow_mut();
+            let text = if answers.is_empty() { String::new() } else { answers.remove(0) };
+            let stderr = if text.is_empty() {
+                "no matching host key type found"
+            } else {
+                "Permission denied (publickey)."
+            };
+            Ok((RemoteOutput { status: Some(255), stdout: String::new(), stderr: stderr.into() }, text))
         }
 
         fn ssh_version(&self) -> io::Result<String> {
