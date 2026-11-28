@@ -229,13 +229,26 @@ fn host_certificates_from_ssh_keygen_select_the_server() {
     let mut hosts = Vec::new();
     for (kind, bits) in [("ed25519", "256"), ("ecdsa", "256"), ("ecdsa", "384")] {
         let host_file = path.join(format!("host_{kind}_{bits}"));
-        keygen(&["-t", kind, "-b", bits, "-f", host_file.to_str().unwrap()]);
+        // ssh-key refuses an ECDSA private key whose scalar is shorter than the curve
+        // (leading zero bytes, which OpenSSH leaves out of the mpint): about one key in
+        // 256. Such a key is generated again, else the test fails now and then.
+        let mut host_key = None;
+        for _ in 0..16 {
+            let _ = std::fs::remove_file(&host_file);
+            let _ = std::fs::remove_file(format!("{}.pub", host_file.display()));
+            keygen(&["-t", kind, "-b", bits, "-f", host_file.to_str().unwrap()]);
+            if let Ok(key) = ssh_key::PrivateKey::read_openssh_file(&host_file) {
+                host_key = Some(key);
+                break;
+            }
+        }
+        let host_key = host_key.expect("ssh-key reads one of 16 generated keys");
         let host_pub = format!("{}.pub", host_file.display());
         keygen(&["-s", ca.to_str().unwrap(), "-h", "-I", "srv", "-n", "srv.example", &host_pub]);
         let cert_text = std::fs::read_to_string(format!("{}-cert.pub", host_file.display())).unwrap();
         // ssh-key cannot parse the default "forever" validity, so decode the blob here.
         let cert = base64_decode(cert_text.split_whitespace().nth(1).unwrap());
-        let host = Host { key: ssh_key::PrivateKey::read_openssh_file(&host_file).unwrap() };
+        let host = Host { key: host_key };
         hosts.push((format!("{kind}-{bits}"), host, cert));
     }
     let pinned: Vec<String> = hosts.iter().map(|(_, host, _)| host.openssh()).collect();
